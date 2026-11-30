@@ -11,6 +11,11 @@ env:
   TZ: America/New_York
   CLOUD_SQL_PROXY_VERSION: v2.14.1
 
+# Environments can point to the same SQL instance.
+concurrency:
+  group: ctb-database-migration
+  cancel-in-progress: false
+
 jobs:
   Migrate:
     permissions:
@@ -18,9 +23,32 @@ jobs:
       id-token: "write"
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
+    env:
+      INSTANCE: ${{ secrets.CLOUD_SQL_INSTANCES }}
+      APP_PROJECT: ${{ secrets.PROJECT_ID }}
+      DATABASE: ${{ vars.MIGRATION_DATABASE }}
+      MAINTENANCE_JOB: ${{ vars.MIGRATION_MAINTENANCE_JOB }}
+      MAINTENANCE_REGION: ${{ vars.MIGRATION_MAINTENANCE_REGION }}
 
     steps:
       - uses: "actions/checkout@v4"
+        with:
+          persist-credentials: false
+
+      - name: Require an explicit target and maintenance control
+        shell: bash
+        run: |
+          : "${APP_PROJECT:?Missing PROJECT_ID}" "${DATABASE:?Missing MIGRATION_DATABASE}"
+          : "${MAINTENANCE_JOB:?No automated maintenance job configured; refusing to migrate}"
+          : "${MAINTENANCE_REGION:?Missing MIGRATION_MAINTENANCE_REGION}"
+          if [[ ! "$INSTANCE" =~ ^[a-z0-9.-]+:[a-z0-9-]+:[a-z0-9-]+$ || ! "$DATABASE" =~ ^[A-Za-z0-9_-]+$ ]]; then
+            echo "::error::Expected one Cloud SQL connection name and one CTB database name."
+            exit 1
+          fi
+
+      - name: Build migration image from the selected commit
+        run: git archive --format=tar "$GITHUB_SHA" | docker build -t ctb-migrate -
+        shell: bash
 
       - id: "auth"
         name: "Authenticate to Google Cloud"
@@ -34,11 +62,14 @@ jobs:
         uses: "google-github-actions/setup-gcloud@v2"
 
       - name: Generate .env file
-        run: echo "${{ secrets.ENV_FILE }}" > .env
+        env:
+          CTB_CONFIG: ${{ secrets.ENV_FILE }}
+        run: |
+          : "${CTB_CONFIG:?Missing ENV_FILE}"
+          umask 077
+          printf '%s\n' "$CTB_CONFIG" > "$RUNNER_TEMP/ctb-migrate.env"
 
       - name: Start Cloud SQL Auth Proxy
-        env:
-          INSTANCE: ${{ secrets.CLOUD_SQL_INSTANCES }}
         run: |
           curl -sSfL -o cloud-sql-proxy "https://storage.googleapis.com/cloud-sql-connectors/cloud-sql-proxy/${CLOUD_SQL_PROXY_VERSION}/cloud-sql-proxy.linux.amd64"
           chmod +x cloud-sql-proxy
@@ -51,39 +82,47 @@ jobs:
           cat proxy.log
           exit 1
 
-      - name: Build image
-        run: docker build -t ctb-migrate .
+      - name: Verify the connected database before draining writers
+        run: |
+          docker run --rm --network none --hostname ctb-migrate --add-host ctb-migrate:127.0.0.1 \
+            -v /cloudsql:/cloudsql:ro \
+            -v "$RUNNER_TEMP/ctb-migrate.env:/app/.env:ro" \
+            -e INSTANCE -e DATABASE ctb-migrate python3 -c '
+          import os
+          from django.db import connection
+          db = connection.settings_dict
+          if (connection.vendor != "mysql" or db["HOST"] != "/cloudsql/" + os.environ["INSTANCE"]
+                  or db["NAME"] != os.environ["DATABASE"]):
+              raise SystemExit("CTB settings do not match the backup instance and selected database")
+          with connection.cursor() as cursor:
+              cursor.execute("SELECT DATABASE()")
+              if cursor.fetchone()[0] != os.environ["DATABASE"]:
+                  raise SystemExit("Connected to an unexpected database")'
+
+      - id: drain
+        name: Block new CTB writers and wait for existing writers to drain
+        run: bash .github/scripts/migration-maintenance.sh enter
 
       - id: backup
-        name: Back up database
-        env:
-          INSTANCE: ${{ secrets.CLOUD_SQL_INSTANCES }}
-          PROJECT_ID: ${{ secrets.PROJECT_ID }}
-        run: |
-          DESCRIPTION="pre-migrate run ${{ github.run_id }} (${GITHUB_SHA::7})"
-          echo "description=$DESCRIPTION" >> "$GITHUB_OUTPUT"
-          gcloud sql backups create \
-            --instance="${INSTANCE##*:}" \
-            --project="$PROJECT_ID" \
-            --description="$DESCRIPTION"
-          BACKUP_ID=$(gcloud sql backups list \
-            --instance="${INSTANCE##*:}" \
-            --project="$PROJECT_ID" \
-            --filter="description='$DESCRIPTION'" \
-            --limit=1 \
-            --format="value(id)")
-          echo "id=$BACKUP_ID" >> "$GITHUB_OUTPUT"
+        name: Create and verify a successful on-demand backup for this attempt
+        run: bash .github/scripts/migration-backup.sh
 
       - id: migrate
         name: Run migrations
         run: |
           set -o pipefail
-          docker run --rm \
-            -v /cloudsql:/cloudsql \
-            -v "$PWD/.env:/app/.env:ro" \
+          docker run --rm --network none --hostname ctb-migrate --add-host ctb-migrate:127.0.0.1 \
+            -v /cloudsql:/cloudsql:ro \
+            -v "$RUNNER_TEMP/ctb-migrate.env:/app/.env:ro" \
             ctb-migrate \
-            sh -c "python3 manage.py migrate --noinput --settings=ctb.settings && python3 manage.py showmigrations --settings=ctb.settings" \
+            sh -ec 'python3 manage.py migrate --noinput --settings=ctb.settings
+                    python3 manage.py migrate --check --settings=ctb.settings
+                    python3 manage.py showmigrations --settings=ctb.settings' \
             2>&1 | tee migrate.log
+
+      - id: resume
+        name: Release maintenance only after migration checks succeed
+        run: bash .github/scripts/migration-maintenance.sh leave
 
       - name: Cloud SQL Auth Proxy logs
         if: always()
@@ -96,6 +135,8 @@ jobs:
           BACKUP_DESCRIPTION: ${{ steps.backup.outputs.description }}
           BACKUP_OUTCOME: ${{ steps.backup.outcome }}
           MIGRATE_OUTCOME: ${{ steps.migrate.outcome }}
+          DRAIN_OUTCOME: ${{ steps.drain.outcome }}
+          RESUME_OUTCOME: ${{ steps.resume.outcome }}
           TARGET_ENV: ${{ inputs.environment }}
         run: |
           {
@@ -107,11 +148,17 @@ jobs:
             echo "| Commit | \`${GITHUB_SHA::7}\` |"
             echo "| Triggered by | @${GITHUB_ACTOR} |"
             echo "| Cloud SQL Proxy | \`${CLOUD_SQL_PROXY_VERSION}\` |"
+            echo "| Drain writers | ${DRAIN_OUTCOME:-not run} |"
             echo "| Backup | ${BACKUP_OUTCOME:-not run} |"
             echo "| Backup ID | \`${BACKUP_ID:-n/a}\` |"
             echo "| Backup description | ${BACKUP_DESCRIPTION:-n/a} |"
             echo "| Migration result | ${MIGRATE_OUTCOME:-not run} |"
+            echo "| Resume writers | ${RESUME_OUTCOME:-not run} |"
             echo "| Finished | $(date '+%Y-%m-%d %H:%M:%S %Z') |"
+            if [[ "$DRAIN_OUTCOME" != skipped && "$RESUME_OUTCOME" != success ]]; then
+              echo
+              echo "**Maintenance may still be active. Inspect the control before retrying or reopening access.**"
+            fi
             if [ -f migrate.log ]; then
               echo
               echo "<details><summary>Migration output</summary>"
