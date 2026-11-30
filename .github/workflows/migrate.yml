@@ -3,21 +3,60 @@ on:
   workflow_dispatch:
     inputs:
       environment:
-        description: "Environment to migrate"
+        description: "Target GitHub environment"
         type: environment
         required: true
+      operation:
+        description: "Check settings only, or perform the migration"
+        type: choice
+        required: true
+        default: check-configuration
+        options:
+          - check-configuration
+          - migrate
 
 env:
   TZ: America/New_York
   CLOUD_SQL_PROXY_VERSION: v2.14.1
 
-# Environments can point to the same SQL instance.
-concurrency:
-  group: ctb-database-migration
-  cancel-in-progress: false
-
 jobs:
+  configuration:
+    name: Check required settings (names only)
+    permissions: {}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Report missing settings without exposing values
+        shell: bash
+        env:
+          HAS_PROJECT_ID: ${{ secrets.PROJECT_ID != '' }}
+          HAS_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.WORKLOAD_IDENTITY_PROVIDER != '' }}
+          HAS_SERVICE_ACCOUNT: ${{ secrets.SERVICE_ACCOUNT != '' }}
+          HAS_CLOUD_SQL_INSTANCES: ${{ secrets.CLOUD_SQL_INSTANCES != '' }}
+          HAS_ENV_FILE: ${{ secrets.ENV_FILE != '' }}
+          HAS_MIGRATION_DATABASE: ${{ vars.MIGRATION_DATABASE != '' }}
+          HAS_MIGRATION_MAINTENANCE_JOB: ${{ vars.MIGRATION_MAINTENANCE_JOB != '' }}
+          HAS_MIGRATION_MAINTENANCE_REGION: ${{ vars.MIGRATION_MAINTENANCE_REGION != '' }}
+        run: |
+          missing=()
+          for name in PROJECT_ID WORKLOAD_IDENTITY_PROVIDER SERVICE_ACCOUNT CLOUD_SQL_INSTANCES ENV_FILE \
+                      MIGRATION_DATABASE MIGRATION_MAINTENANCE_JOB MIGRATION_MAINTENANCE_REGION; do
+            if [[ "$(printenv "HAS_$name")" != true ]]; then missing+=("$name"); fi
+          done
+          if (( ${#missing[@]} )); then
+            echo "::error::Missing or empty GitHub settings: ${missing[*]}"
+            echo "Missing or empty GitHub settings: ${missing[*]}" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo 'All five secrets and three variables are present. Values and cloud access were not verified.' >> "$GITHUB_STEP_SUMMARY"
+
   Migrate:
+    needs: configuration
+    if: inputs.operation == 'migrate'
+    # Environments can point to the same SQL instance. Checks alone do not take this lock.
+    concurrency:
+      group: ctb-database-migration
+      cancel-in-progress: false
     permissions:
       contents: "read"
       id-token: "write"
@@ -99,9 +138,14 @@ jobs:
               if cursor.fetchone()[0] != os.environ["DATABASE"]:
                   raise SystemExit("Connected to an unexpected database")'
 
-      - id: drain
-        name: Block new CTB writers and wait for existing writers to drain
+      - id: fence
+        name: Block new CTB writes for this run
         run: bash .github/scripts/migration-maintenance.sh enter
+
+      - id: drain
+        name: Confirm existing CTB writers have drained before backup
+        timeout-minutes: 2
+        run: bash .github/scripts/migration-maintenance.sh drain
 
       - id: backup
         name: Create and verify a successful on-demand backup for this attempt
@@ -135,6 +179,7 @@ jobs:
           BACKUP_DESCRIPTION: ${{ steps.backup.outputs.description }}
           BACKUP_OUTCOME: ${{ steps.backup.outcome }}
           MIGRATE_OUTCOME: ${{ steps.migrate.outcome }}
+          FENCE_OUTCOME: ${{ steps.fence.outcome }}
           DRAIN_OUTCOME: ${{ steps.drain.outcome }}
           RESUME_OUTCOME: ${{ steps.resume.outcome }}
           TARGET_ENV: ${{ inputs.environment }}
@@ -148,14 +193,16 @@ jobs:
             echo "| Commit | \`${GITHUB_SHA::7}\` |"
             echo "| Triggered by | @${GITHUB_ACTOR} |"
             echo "| Cloud SQL Proxy | \`${CLOUD_SQL_PROXY_VERSION}\` |"
-            echo "| Drain writers | ${DRAIN_OUTCOME:-not run} |"
+            echo "| Maintenance owner | \`${GITHUB_REPOSITORY}/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}\` |"
+            echo "| Block new writes | ${FENCE_OUTCOME:-not run} |"
+            echo "| Confirm drain (2 min deadline) | ${DRAIN_OUTCOME:-not run} |"
             echo "| Backup | ${BACKUP_OUTCOME:-not run} |"
             echo "| Backup ID | \`${BACKUP_ID:-n/a}\` |"
             echo "| Backup description | ${BACKUP_DESCRIPTION:-n/a} |"
             echo "| Migration result | ${MIGRATE_OUTCOME:-not run} |"
             echo "| Resume writers | ${RESUME_OUTCOME:-not run} |"
             echo "| Finished | $(date '+%Y-%m-%d %H:%M:%S %Z') |"
-            if [[ "$DRAIN_OUTCOME" != skipped && "$RESUME_OUTCOME" != success ]]; then
+            if [[ "$FENCE_OUTCOME" != skipped && "$RESUME_OUTCOME" != success ]]; then
               echo
               echo "**Maintenance may still be active. Inspect the control before retrying or reopening access.**"
             fi
