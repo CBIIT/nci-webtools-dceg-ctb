@@ -4,6 +4,7 @@ require "tmpdir"
 require "open3"
 require "fileutils"
 require "json"
+require "shellwords"
 
 class MigrationGatesTest < Minitest::Test
   ROOT = File.expand_path("../..", __dir__)
@@ -200,23 +201,38 @@ class MigrationGatesTest < Minitest::Test
     assert_match(/--args=leave/, File.readlines(@calls).last)
   end
 
-  def discover(extra = {}, *args)
+  def discover(extra = {}, *args, input: "")
     stub("gcloud", <<~'SH')
       echo "$*" >> "$CALLS"
       case "$*" in
         "config get-value project") echo app-project;;
-        'run jobs list --project=app-project --filter=metadata.name=ctb-db-migration-job-id --format=value(metadata.labels."cloud.googleapis.com/location")')
-          echo "${JOB_REGIONS-job-region}";;
+        'run jobs list --project=app-project --format=value(name,region)')
+          [[ -z "$JOB_WARNING" ]] || echo "WARNING: Some regions did not respond." >&2
+          printf 'other-job\tunrelated-region\n'
+          for r in ${JOB_REGIONS-job-region}; do printf 'ctb-db-migration-job-id\t%s\n' "$r"; done;;
         'app versions list --project=app-project --service=default --hide-no-traffic --format=value(version.id)') printf 'v1\nv2\n';;
         'app versions describe '*betaSettings.cloud_sql_instances*) echo "sql-project:sql-region:instance";;
         'app versions describe v2 '*envVariables.DATABASE_NAME*) echo "${SECOND_SCHEMA-${SCHEMA-ctb}}";;
         'app versions describe '*envVariables.DATABASE_NAME*) echo "${SCHEMA-ctb}";;
+        'app versions describe '*'--format=value(serviceAccount)') echo "${WEB_ACCOUNT-web@app-project.iam.gserviceaccount.com}";;
+        'app describe --project=app-project --format=value(serviceAccount)') echo "${APP_ACCOUNT-app-project@appspot.gserviceaccount.com}";;
         'sql instances describe instance --project=sql-project --format=value(databaseVersion)') echo MYSQL_8_0;;
         'sql databases list --project=sql-project --instance=instance --format=value(name)') printf 'mysql\nctb\n';;
+        'run regions list --project=app-project --format=value(locationId)') printf 'sql-region\napproved-region\n';;
+        'iam service-accounts list --project=app-project --filter=email='*'@app-project.iam.gserviceaccount.com --format=value(email,disabled)')
+          printf '%s' "$ACCOUNT_ROW"; exit "${IAM_RC:-0}";;
+        'artifacts repositories list --project=app-project --location=all --format=value(name,format,mode)')
+          printf 'projects/app-project/locations/us/repositories/release\tDOCKER\tSTANDARD_REPOSITORY\n'
+          printf 'projects/app-project/locations/eu/repositories/cache\tDOCKER\tREMOTE_REPOSITORY\n'
+          [[ -z "$AR_WARNING" ]] || echo 'WARNING: Failed to list repositories for a location' >&2;;
+        'artifacts docker images list us-docker.pkg.dev/app-project/release --project=app-project --include-tags --format=value(package,version,tags.list(separator=","))')
+          printf '%s' "$IMAGE_ROWS"; exit "${IMAGES_RC:-0}";;
+        "artifacts versions describe $DIGEST --project=${RELEASE_PROJECT:-app-project} --location=us --repository=release --package=team/controller --format=value(annotations.ctb_writer_control)")
+          printf '%s' "$RELEASE_PATH";;
         *) exit 99;;
       esac
     SH
-    Open3.capture3(@env.merge(extra), "bash", File.join(ROOT, "scripts/discover-migration-settings.sh"), *args)
+    Open3.capture3(@env.merge(extra), "bash", File.join(ROOT, "scripts/discover-migration-settings.sh"), *args, stdin_data: input)
   end
 
   def test_discovery_uses_job_region_and_cross_project_sql_attachment
@@ -229,7 +245,7 @@ class MigrationGatesTest < Minitest::Test
   end
 
   def test_discovery_requires_schema_evidence_even_with_only_one_candidate
-    out, _, status = discover("SCHEMA" => "")
+    out, _, status = discover({"SCHEMA" => ""})
     refute status.success?
     refute_includes out, "MIGRATION_DATABASE="
     file = File.join(@tmp, "approved.env")
@@ -246,5 +262,92 @@ class MigrationGatesTest < Minitest::Test
       _, _, status = discover(extra)
       refute status.success?, extra.inspect
     end
+  end
+
+  def prepare(extra = {}, *args, input: "yes\n")
+    digest = "sha256:#{"a" * 64}"
+    base = "us-docker.pkg.dev/app-project/release"
+    rows = "#{base}/web\t#{digest}\tlatest,ctb-migration-approved-old\n#{base}/team/controller\t#{digest}\tv2,ctb-migration-approved"
+    fixtures = {"JOB_REGIONS" => "", "DIGEST" => digest, "IMAGE_ROWS" => rows, "RELEASE_PATH" => "/site/bin/fence",
+                "ACCOUNT_ROW" => "ctb-migration-controller@app-project.iam.gserviceaccount.com\tFalse"}
+    discover(fixtures.merge(extra), "--prepare-job", "--project", "app-project", *args, input: input)
+  end
+
+  def test_first_deployment_resolves_exact_create_arguments_without_querying_schema_or_executing
+    out, err, status = prepare
+    assert status.success?, err
+    command = out.lines.grep(/^gcloud /).fetch(0).shellsplit
+    assert_equal %w[gcloud run jobs create ctb-db-migration-job-id --project=app-project --region=sql-region] +
+      ["--image=us-docker.pkg.dev/app-project/release/team/controller@sha256:#{"a" * 64}"] +
+      %w[--service-account=ctb-migration-controller@app-project.iam.gserviceaccount.com
+         --command=python3,/app/scripts/migration_controller.py --set-env-vars=CTB_WRITER_CONTROL=/site/bin/fence
+         --tasks=1 --parallelism=1 --max-retries=0], command
+    refute_match(/DATABASE_NAME|^sql |run jobs (create|deploy|execute|update)|iam .* add-iam-policy-binding/, File.read(@calls))
+    out, err, status = prepare({}, "--region", "approved-region")
+    assert status.success?, err
+    assert_includes out, "--region=approved-region"
+  end
+
+  def test_existing_job_never_prepares_a_duplicate_and_incomplete_inventories_do_not_authorize_creation
+    out, err, status = prepare({"JOB_REGIONS" => "elsewhere"})
+    assert status.success?, err
+    assert_includes out, "already exists"
+    refute_match(/^gcloud /, out)
+    refute_match(/artifacts|iam |app versions/, File.read(@calls))
+    [{"JOB_WARNING" => "1"}, {"AR_WARNING" => "1"}, {"IMAGES_RC" => "1"}, {"IAM_RC" => "1"}].each do |extra|
+      out, err, status = prepare(extra)
+      refute status.success?, extra.inspect
+      assert_match(/inventory|incomplete/i, err)
+      refute_match(/^gcloud /, out)
+    end
+  end
+
+  def test_missing_first_deployment_prerequisites_are_reported_together
+    out, err, status = prepare({"ACCOUNT_ROW" => "", "IMAGE_ROWS" => ""})
+    refute status.success?
+    assert_includes err, "No enabled dedicated runtime identity"
+    assert_includes err, "No ctb-migration-approved release"
+    assert_includes out, "Proposed REGION=sql-region"
+    refute_match(/^gcloud /, out)
+  end
+
+  def test_reviewed_shared_release_and_already_provisioned_identity_need_no_duplicate_resources
+    image = "us-docker.pkg.dev/shared-project/release/team/controller@sha256:#{"a" * 64}"
+    account = "site-controller@app-project.iam.gserviceaccount.com"
+    out, err, status = prepare({"RELEASE_PROJECT" => "shared-project", "ACCOUNT_ROW" => account},
+                               "--image", image, "--runtime-account", account)
+    assert status.success?, err
+    assert_includes out, "--image=#{image} --service-account=#{account}"
+    refute_includes File.read(@calls), "artifacts repositories list"
+    [["--image", image.split("@")[0] + ":latest"], ["--runtime-account", "123-compute@developer.gserviceaccount.com"],
+     ["--runtime-account", "ctb@foreign-project.iam.gserviceaccount.com"]].each do |args|
+      out, _, status = prepare({}, *args)
+      refute status.success?
+      refute_match(/^gcloud /, out)
+    end
+  end
+
+  def test_rejects_ambiguous_or_invalid_releases_wrong_identity_and_unconfirmed_region
+    image = "us-docker.pkg.dev/app-project/release/team/controller"
+    digest = "sha256:#{"a" * 64}"
+    approved = "#{image}\t#{digest}\tctb-migration-approved"
+    [{"IMAGE_ROWS" => "#{approved}\n#{approved.sub('team/controller', 'other')}"},
+     {"IMAGE_ROWS" => approved.sub(digest, "latest")}, {"IMAGE_ROWS" => approved.sub("/app-project/", "/other-project/")},
+     {"RELEASE_PATH" => ""}, {"RELEASE_PATH" => "bin/fence"}, {"RELEASE_PATH" => "/site/../wrong"},
+     {"RELEASE_PATH" => "/bin/fence,OTHER=value"}, {"ACCOUNT_ROW" => "other@app-project.iam.gserviceaccount.com"},
+     {"ACCOUNT_ROW" => "ctb-migration-controller@app-project.iam.gserviceaccount.com\tTrue"},
+     {"WEB_ACCOUNT" => "ctb-migration-controller@app-project.iam.gserviceaccount.com"},
+     {"WEB_ACCOUNT" => "", "APP_ACCOUNT" => "ctb-migration-controller@app-project.iam.gserviceaccount.com"},
+     {"WEB_ACCOUNT" => "", "APP_ACCOUNT" => ""}].each do |extra|
+      out, _, status = prepare(extra)
+      refute status.success?, extra.inspect
+      refute_match(/^gcloud /, out)
+    end
+    out, _, status = prepare({}, "--region", "invalid-region")
+    refute status.success?
+    refute_match(/^gcloud /, out)
+    out, _, status = prepare({}, input: "")
+    refute status.success?
+    refute_match(/^gcloud /, out)
   end
 end

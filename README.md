@@ -33,6 +33,36 @@ or confirm the schema from the on-instance list. The script never sources the
 file, prints passwords, writes GitHub settings, or executes a Cloud Run Job.
 It reports incomplete discovery rather than guessing an undeployed job's region.
 
+**If the job does not exist yet**, the cloud owner can prepare its creation
+command from the same script. Select the tier's app project in Cloud Shell, then run:
+
+```bash
+bash scripts/discover-migration-settings.sh --prepare-job
+```
+
+No shell variables or GitHub settings need to be set first. The script prints
+the app project and fixed job name, checks for an existing job in any region,
+and gathers the following inputs. It does **not** ask for the schema, open the
+database, run `migration_controller.py`, or create anything.
+
+| Create input | How the helper obtains it |
+|---|---|
+| `REGION` | Proposes the region in the serving app's Cloud SQL connection and checks that Cloud Run supports it. The owner must confirm the deployment region; use `--region` if a different location is approved. |
+| `IMAGE_BY_DIGEST` | Looks for exactly one image tagged `ctb-migration-approved` in the app project's standard Artifact Registry Docker repositories. Uses the immutable `sha256` digest, never `latest`. The release owner can instead pass an approved full digest URI with `--image`, including from a shared registry project. |
+| `WRITER_CONTROL_PATH` | Reads the `ctb_writer_control` **Artifact Registry version annotation** from that exact digest, not a local file or an arbitrary image tag. The release team records the tested absolute path when packaging the executable that stops, checks, and resumes CTB writes. |
+| `CONTROLLER_SA` | Checks that `ctb-migration-controller@<app-project>.iam.gserviceaccount.com` exists and is enabled, or verifies a different dedicated account supplied with `--runtime-account`. Never substitute GitHub's dispatcher or the App Engine web identity. |
+
+These are **discovery conventions**, not resources this PR has deployed or new
+GitHub variables. Restrict promotion and version-annotation writes to the
+release owners. A tag or path is not a security attestation. If the controller
+and site adapter have not been built and released, or IAM has not provided the
+dedicated identity, the script reports what's missing instead of guessing.
+Read errors or partial inventories also stop it. Once the inputs are complete,
+confirm them to **print** a fully substituted `gcloud run jobs create` command.
+Review the adapter's required network, secret bindings, and IAM separately
+before using it; discovery does not verify image contents, access or fencing.
+The workflow, not this setup script, executes the deployed job later.
+
 Before the workflow is registered, list just the names on the `dev` environment:
 
 ```bash
