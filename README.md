@@ -15,7 +15,21 @@ or create a backup. A passing check proves presence, not correctness or access.
 | Secrets `PROJECT_ID`, `WORKLOAD_IDENTITY_PROVIDER`, `SERVICE_ACCOUNT` | Dev or other selected app project, federation provider, and dispatcher identity |
 | Secrets `CLOUD_SQL_INSTANCES`, `ENV_FILE` | **One** approved `project:region:instance` and the matching CTB runtime config; never print the file |
 | Variable `MIGRATION_DATABASE` | Approved MySQL schema, matching CTB's effective `DATABASE_NAME` |
-| Variables `MIGRATION_MAINTENANCE_JOB`, `MIGRATION_MAINTENANCE_REGION` | Provisioned maintenance Cloud Run Job name and region in the app project |
+| Variable `MIGRATION_MAINTENANCE_REGION` | Region of the Cloud Run Job `ctb-db-migration-job-id` in the selected environment's app project |
+
+The workflow uses the same job name in every tier; no GitHub job-name variable
+is needed. In **Google Cloud Console > Cloud Run > Jobs**, select the tier's
+app project (`PROJECT_ID`) and read the **Region** for `ctb-db-migration-job-id`.
+Alternatively, list matching jobs and their locations:
+
+```bash
+gcloud run jobs list --project="$APP_PROJECT" --filter='metadata.name=ctb-db-migration-job-id'
+```
+
+Set `APP_PROJECT` to that tier's app project ID. If the job hasn't been deployed,
+get the intended region from the cloud owner and confirm it after deployment;
+do not infer it from Cloud SQL. If there are multiple matches, confirm which
+regional deployment is approved for the tier.
 
 Before the workflow is registered, list just the names on the `dev` environment:
 

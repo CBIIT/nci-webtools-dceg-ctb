@@ -35,12 +35,11 @@ jobs:
           HAS_CLOUD_SQL_INSTANCES: ${{ secrets.CLOUD_SQL_INSTANCES != '' }}
           HAS_ENV_FILE: ${{ secrets.ENV_FILE != '' }}
           HAS_MIGRATION_DATABASE: ${{ vars.MIGRATION_DATABASE != '' }}
-          HAS_MIGRATION_MAINTENANCE_JOB: ${{ vars.MIGRATION_MAINTENANCE_JOB != '' }}
           HAS_MIGRATION_MAINTENANCE_REGION: ${{ vars.MIGRATION_MAINTENANCE_REGION != '' }}
         run: |
           missing=()
           for name in PROJECT_ID WORKLOAD_IDENTITY_PROVIDER SERVICE_ACCOUNT CLOUD_SQL_INSTANCES ENV_FILE \
-                      MIGRATION_DATABASE MIGRATION_MAINTENANCE_JOB MIGRATION_MAINTENANCE_REGION; do
+                      MIGRATION_DATABASE MIGRATION_MAINTENANCE_REGION; do
             if [[ "$(printenv "HAS_$name")" != true ]]; then missing+=("$name"); fi
           done
           if (( ${#missing[@]} )); then
@@ -48,7 +47,7 @@ jobs:
             echo "Missing or empty GitHub settings: ${missing[*]}" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          echo 'All five secrets and three variables are present. Values and cloud access were not verified.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'All five secrets and two variables are present. Values and cloud access were not verified.' >> "$GITHUB_STEP_SUMMARY"
 
   Migrate:
     needs: configuration
@@ -67,7 +66,7 @@ jobs:
       INSTANCE: ${{ secrets.CLOUD_SQL_INSTANCES }}
       APP_PROJECT: ${{ secrets.PROJECT_ID }}
       DATABASE: ${{ vars.MIGRATION_DATABASE }}
-      MAINTENANCE_JOB: ${{ vars.MIGRATION_MAINTENANCE_JOB }}
+      MAINTENANCE_JOB: ctb-db-migration-job-id
       MAINTENANCE_REGION: ${{ vars.MIGRATION_MAINTENANCE_REGION }}
 
     steps:

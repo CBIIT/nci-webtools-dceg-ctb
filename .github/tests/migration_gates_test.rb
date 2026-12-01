@@ -19,7 +19,7 @@ class MigrationGatesTest < Minitest::Test
     @env = {
       "PATH" => "#{@tmp}:#{ENV.fetch("PATH")}", "CALLS" => @calls,
       "GITHUB_OUTPUT" => @output, "INSTANCE" => "sql-project:region:instance",
-      "APP_PROJECT" => "app-project", "DATABASE" => "ctb", "MAINTENANCE_JOB" => "ctb-control",
+      "APP_PROJECT" => "app-project", "DATABASE" => "ctb", "MAINTENANCE_JOB" => JOBS.fetch("Migrate").fetch("env").fetch("MAINTENANCE_JOB"),
       "MAINTENANCE_REGION" => "region", "GITHUB_REPOSITORY" => "org/repo",
       "GITHUB_RUN_ID" => "42", "GITHUB_RUN_ATTEMPT" => "2", "GITHUB_SHA" => "abc123456",
       "CONTROLLER" => CONTROLLER, "CTB_WRITER_CONTROL" => File.join(@tmp, "writer-control"),
