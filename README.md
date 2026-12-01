@@ -44,6 +44,19 @@ GitHub executes the designated Cloud Run Job with `gcloud run jobs execute
 (`repository/run-id/attempt`). A GitHub concurrency lock only serializes
 migration runs; it does not block users.
 
+Before connecting to the database or calling `enter`, the migration lists all
+executions of the configured maintenance job. For each nonterminal execution,
+it checks the dispatcher identity, target, operation, and GitHub owner against
+a completed earlier attempt of this migration workflow. It cancels only those
+executions, waits for Cloud Run to report completion with zero running tasks,
+and lists again. Unknown owners, active GitHub runs, API errors, or a five-minute
+cleanup timeout stop the migration. Completed execution history and the job
+definition are not deleted. The dispatcher needs execution list/get/cancel
+access on this job and permission to read the cancellation operation status;
+GitHub needs Actions read access. Cancelling an execution
+does not undo a write block: inspect a previous owner's block before recovery;
+the new attempt must not take it over. Check-only runs never perform cleanup.
+
 1. **`enter`** installs a durable block on new CTB writes for this owner. An
    existing block belonging to a different owner is an error.
 2. **`drain`** checks immediately, then polls only while **known** work is busy.

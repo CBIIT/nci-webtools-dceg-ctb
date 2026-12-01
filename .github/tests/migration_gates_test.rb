@@ -114,6 +114,17 @@ class MigrationGatesTest < Minitest::Test
     refute File.exist?(@calls)
   end
 
+  def test_cleanup_failure_blocks_database_and_maintenance_steps
+    index = STEPS.index { |s| s["id"] == "cleanup" }
+    cleanup = STEPS.fetch(index)
+    assert_operator index, :>, STEPS.index { |s| s["id"] == "auth" }
+    assert_operator index, :<, STEPS.index { |s| s["name"] == "Start Cloud SQL Auth Proxy" }
+    assert_nil cleanup["if"]
+    assert_nil cleanup["continue-on-error"]
+    assert_operator cleanup.fetch("timeout-minutes"), :>, 0
+    assert_operator index, :<, STEPS.index { |s| s["id"] == "fence" }
+  end
+
   def test_good_backup_in_sql_project_precedes_migration_and_release
     first = report
     first["writers"]["scheduled"] = "busy"

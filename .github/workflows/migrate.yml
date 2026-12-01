@@ -58,6 +58,7 @@ jobs:
       group: ctb-database-migration
       cancel-in-progress: false
     permissions:
+      actions: read
       contents: "read"
       id-token: "write"
     runs-on: ubuntu-latest
@@ -99,6 +100,14 @@ jobs:
 
       - name: "Set up Google Cloud SDK"
         uses: "google-github-actions/setup-gcloud@v2"
+
+      - id: cleanup
+        name: Cancel and verify previous maintenance executions
+        timeout-minutes: 5
+        env:
+          DISPATCHER: ${{ secrets.SERVICE_ACCOUNT }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/cleanup_executions.py
 
       - name: Generate .env file
         env:
@@ -180,6 +189,7 @@ jobs:
           BACKUP_OUTCOME: ${{ steps.backup.outcome }}
           MIGRATE_OUTCOME: ${{ steps.migrate.outcome }}
           FENCE_OUTCOME: ${{ steps.fence.outcome }}
+          CLEANUP_OUTCOME: ${{ steps.cleanup.outcome }}
           DRAIN_OUTCOME: ${{ steps.drain.outcome }}
           RESUME_OUTCOME: ${{ steps.resume.outcome }}
           TARGET_ENV: ${{ inputs.environment }}
@@ -194,6 +204,7 @@ jobs:
             echo "| Triggered by | @${GITHUB_ACTOR} |"
             echo "| Cloud SQL Proxy | \`${CLOUD_SQL_PROXY_VERSION}\` |"
             echo "| Maintenance owner | \`${GITHUB_REPOSITORY}/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}\` |"
+            echo "| Previous executions stopped | ${CLEANUP_OUTCOME:-not run} |"
             echo "| Block new writes | ${FENCE_OUTCOME:-not run} |"
             echo "| Confirm drain (2 min deadline) | ${DRAIN_OUTCOME:-not run} |"
             echo "| Backup | ${BACKUP_OUTCOME:-not run} |"
