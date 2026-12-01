@@ -194,4 +194,9 @@ class MigrationGatesTest < Minitest::Test
     assert_equal "migrate", gate_sequence("DOCKER_RC" => "1")
     refute_match(/--args=leave/, File.read(@calls))
   end
+
+  def test_failed_release_does_not_report_success
+    assert_equal "resume", gate_sequence("LEAVE_RC" => "1")
+    assert_match(/--args=leave/, File.readlines(@calls).last)
+  end
 end

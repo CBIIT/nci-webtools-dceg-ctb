@@ -107,3 +107,19 @@ writers; a quiet process list is not proof. Provably read-only clients need not
 be disconnected, though long transactions can delay DDL. Keep the migration
 login usable and separate if blocking application logins. Do not shut down a
 shared instance or kill unrelated sessions.
+
+#### Run the migration scenarios locally
+
+From the PR checkout, run `bash scripts/test-migration-workflow.sh` with
+Python 3.8+ and Ruby with Minitest available. The script runs both suites,
+prints scenario names and exits nonzero if either suite fails. No credentials,
+Docker daemon, Cloud Run Job or database are needed.
+
+The old-drain scenario exercises the cleanup entrypoint: Cloud Run reports an
+active `drain`, GitHub confirms the exact previous run and attempt completed,
+and the test expects cancellation, terminal confirmation, and a final inventory.
+Other scenarios cover empty or ambiguous inventory, an active or unrelated
+owner, failed cancellation, and the downstream configuration, drain, backup,
+migration and release gates. Cloud Run HTTP responses, GitHub, `gcloud`,
+writer controls and Docker are simulated; this does not verify live IAM,
+GitHub's hosted timeout enforcement, MySQL migrations or actual writer isolation.
