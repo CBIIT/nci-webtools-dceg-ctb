@@ -15,21 +15,23 @@ or create a backup. A passing check proves presence, not correctness or access.
 | Secrets `PROJECT_ID`, `WORKLOAD_IDENTITY_PROVIDER`, `SERVICE_ACCOUNT` | Dev or other selected app project, federation provider, and dispatcher identity |
 | Secrets `CLOUD_SQL_INSTANCES`, `ENV_FILE` | **One** approved `project:region:instance` and the matching CTB runtime config; never print the file |
 | Variable `MIGRATION_DATABASE` | Approved MySQL schema, matching CTB's effective `DATABASE_NAME` |
-| Variable `MIGRATION_MAINTENANCE_REGION` | Region of the Cloud Run Job `ctb-db-migration-job-id` in the selected environment's app project |
+| Variable `MIGRATION_REGION` | Region of the Cloud Run Job `ctb-db-migration-job-id` in the selected environment's app project |
 
-The workflow uses the same job name in every tier; no GitHub job-name variable
-is needed. In **Google Cloud Console > Cloud Run > Jobs**, select the tier's
-app project (`PROJECT_ID`) and read the **Region** for `ctb-db-migration-job-id`.
-Alternatively, list matching jobs and their locations:
+The workflow uses the same `MIGRATION_JOB` name in every tier; no GitHub
+job-name variable is needed. From the checkout on a signed-in laptop or in
+Cloud Shell, discover the project, controller region, attached SQL project and
+instance, and schema in one read-only command:
 
 ```bash
-gcloud run jobs list --project="$APP_PROJECT" --filter='metadata.name=ctb-db-migration-job-id'
+bash scripts/discover-migration-settings.sh
 ```
 
-Set `APP_PROJECT` to that tier's app project ID. If the job hasn't been deployed,
-get the intended region from the cloud owner and confirm it after deployment;
-do not infer it from Cloud SQL. If there are multiple matches, confirm which
-regional deployment is approved for the tier.
+Check the printed `APP_PROJECT`: it defaults to the active gcloud project, not
+necessarily dev. Use `--project PROJECT_ID` to select another tier. When the
+schema is only in the packaged `.env`, pass `--env-file /path/to/approved.env`
+or confirm the schema from the on-instance list. The script never sources the
+file, prints passwords, writes GitHub settings, or executes a Cloud Run Job.
+It reports incomplete discovery rather than guessing an undeployed job's region.
 
 Before the workflow is registered, list just the names on the `dev` environment:
 

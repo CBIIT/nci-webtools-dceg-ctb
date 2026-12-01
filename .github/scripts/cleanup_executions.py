@@ -96,12 +96,12 @@ def cleanup(request, get_operation, env):
 
 def main():
     env = os.environ
-    for key in ("APP_PROJECT", "MAINTENANCE_REGION", "MAINTENANCE_JOB"):
+    for key in ("APP_PROJECT", "MIGRATION_REGION", "MIGRATION_JOB"):
         require(re.fullmatch(r"[a-z0-9][a-z0-9-]*", env[key]),
                 f"Expected a single concrete {key}, not a wildcard or resource path.")
     parent = (
-        f"projects/{quote(env['APP_PROJECT'], safe='')}/locations/{quote(env['MAINTENANCE_REGION'], safe='')}"
-        f"/jobs/{quote(env['MAINTENANCE_JOB'], safe='')}/executions"
+        f"projects/{quote(env['APP_PROJECT'], safe='')}/locations/{quote(env['MIGRATION_REGION'], safe='')}"
+        f"/jobs/{quote(env['MIGRATION_JOB'], safe='')}/executions"
     )
     token = subprocess.check_output(["gcloud", "auth", "print-access-token"], text=True).strip()
 

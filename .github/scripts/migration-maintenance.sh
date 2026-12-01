@@ -13,5 +13,5 @@ case "$1" in
     ;;
   *) echo 'Expected enter, drain or leave.' >&2; exit 1 ;;
 esac
-gcloud run jobs execute "$MAINTENANCE_JOB" --project="$APP_PROJECT" --region="$MAINTENANCE_REGION" \
+gcloud run jobs execute "$MIGRATION_JOB" --project="$APP_PROJECT" --region="$MIGRATION_REGION" \
   "${options[@]}" --args="$args" --wait --quiet

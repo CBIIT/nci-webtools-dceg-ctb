@@ -19,8 +19,8 @@ class MigrationGatesTest < Minitest::Test
     @env = {
       "PATH" => "#{@tmp}:#{ENV.fetch("PATH")}", "CALLS" => @calls,
       "GITHUB_OUTPUT" => @output, "INSTANCE" => "sql-project:region:instance",
-      "APP_PROJECT" => "app-project", "DATABASE" => "ctb", "MAINTENANCE_JOB" => JOBS.fetch("Migrate").fetch("env").fetch("MAINTENANCE_JOB"),
-      "MAINTENANCE_REGION" => "region", "GITHUB_REPOSITORY" => "org/repo",
+      "APP_PROJECT" => "app-project", "DATABASE" => "ctb", "MIGRATION_JOB" => JOBS.fetch("Migrate").fetch("env").fetch("MIGRATION_JOB"),
+      "MIGRATION_REGION" => "region", "GITHUB_REPOSITORY" => "org/repo",
       "GITHUB_RUN_ID" => "42", "GITHUB_RUN_ATTEMPT" => "2", "GITHUB_SHA" => "abc123456",
       "CONTROLLER" => CONTROLLER, "CTB_WRITER_CONTROL" => File.join(@tmp, "writer-control"),
       "PROBES" => File.join(@tmp, "probes"), "REPORT" => JSON.generate(report),
@@ -31,7 +31,7 @@ class MigrationGatesTest < Minitest::Test
         "sql backups create") exit "${CREATE_RC:-0}";;
         "sql backups list") printf '%s\n' "$ROWS";;
         "run jobs execute")
-          [[ "$4" == "$MAINTENANCE_JOB" ]] || exit 1
+          [[ "$4" == "$MIGRATION_JOB" ]] || exit 1
           for opt in "$@"; do
             if [[ "$opt" == --args=* ]]; then
               IFS=, read -ra args <<< "${opt#--args=}"
@@ -109,7 +109,7 @@ class MigrationGatesTest < Minitest::Test
 
   def test_missing_maintenance_configuration_stops_before_cloud_calls
     gate = STEPS.find { |s| s.fetch("name", "") == "Require an explicit target and maintenance control" }
-    _, status = Open3.capture2e(@env.merge("MAINTENANCE_JOB" => ""), "bash", "-ec", gate.fetch("run"))
+    _, status = Open3.capture2e(@env.merge("MIGRATION_JOB" => ""), "bash", "-ec", gate.fetch("run"))
     refute status.success?
     refute File.exist?(@calls)
   end
@@ -198,5 +198,53 @@ class MigrationGatesTest < Minitest::Test
   def test_failed_release_does_not_report_success
     assert_equal "resume", gate_sequence("LEAVE_RC" => "1")
     assert_match(/--args=leave/, File.readlines(@calls).last)
+  end
+
+  def discover(extra = {}, *args)
+    stub("gcloud", <<~'SH')
+      echo "$*" >> "$CALLS"
+      case "$*" in
+        "config get-value project") echo app-project;;
+        'run jobs list --project=app-project --filter=metadata.name=ctb-db-migration-job-id --format=value(metadata.labels."cloud.googleapis.com/location")')
+          echo "${JOB_REGIONS-job-region}";;
+        'app versions list --project=app-project --service=default --hide-no-traffic --format=value(version.id)') printf 'v1\nv2\n';;
+        'app versions describe '*betaSettings.cloud_sql_instances*) echo "sql-project:sql-region:instance";;
+        'app versions describe v2 '*envVariables.DATABASE_NAME*) echo "${SECOND_SCHEMA-${SCHEMA-ctb}}";;
+        'app versions describe '*envVariables.DATABASE_NAME*) echo "${SCHEMA-ctb}";;
+        'sql instances describe instance --project=sql-project --format=value(databaseVersion)') echo MYSQL_8_0;;
+        'sql databases list --project=sql-project --instance=instance --format=value(name)') printf 'mysql\nctb\n';;
+        *) exit 99;;
+      esac
+    SH
+    Open3.capture3(@env.merge(extra), "bash", File.join(ROOT, "scripts/discover-migration-settings.sh"), *args)
+  end
+
+  def test_discovery_uses_job_region_and_cross_project_sql_attachment
+    out, err, status = discover
+    assert status.success?, err
+    assert_includes out, "APP_PROJECT=app-project"
+    assert_includes out, "MIGRATION_REGION=job-region"
+    assert_includes out, "SQL_PROJECT=sql-project"
+    assert_includes out, "MIGRATION_DATABASE=ctb"
+  end
+
+  def test_discovery_requires_schema_evidence_even_with_only_one_candidate
+    out, _, status = discover("SCHEMA" => "")
+    refute status.success?
+    refute_includes out, "MIGRATION_DATABASE="
+    file = File.join(@tmp, "approved.env")
+    File.write(file, "PRIVATE_VALUE=never-display-this\nexport DATABASE_NAME='ctb' # approved\n")
+    out, err, status = discover({"SCHEMA" => ""}, "--env-file", file)
+    assert status.success?, err
+    assert_includes out, "MIGRATION_DATABASE=ctb"
+    refute_includes out + err, "never-display-this"
+  end
+
+  def test_discovery_rejects_missing_or_ambiguous_region_and_conflicting_targets
+    [{"JOB_REGIONS" => ""}, {"JOB_REGIONS" => "region-a\nregion-b"},
+     {"SECOND_SCHEMA" => "other"}, {"SCHEMA" => "missing"}].each do |extra|
+      _, _, status = discover(extra)
+      refute status.success?, extra.inspect
+    end
   end
 end

@@ -35,11 +35,11 @@ jobs:
           HAS_CLOUD_SQL_INSTANCES: ${{ secrets.CLOUD_SQL_INSTANCES != '' }}
           HAS_ENV_FILE: ${{ secrets.ENV_FILE != '' }}
           HAS_MIGRATION_DATABASE: ${{ vars.MIGRATION_DATABASE != '' }}
-          HAS_MIGRATION_MAINTENANCE_REGION: ${{ vars.MIGRATION_MAINTENANCE_REGION != '' }}
+          HAS_MIGRATION_REGION: ${{ vars.MIGRATION_REGION != '' }}
         run: |
           missing=()
           for name in PROJECT_ID WORKLOAD_IDENTITY_PROVIDER SERVICE_ACCOUNT CLOUD_SQL_INSTANCES ENV_FILE \
-                      MIGRATION_DATABASE MIGRATION_MAINTENANCE_REGION; do
+                      MIGRATION_DATABASE MIGRATION_REGION; do
             if [[ "$(printenv "HAS_$name")" != true ]]; then missing+=("$name"); fi
           done
           if (( ${#missing[@]} )); then
@@ -66,8 +66,8 @@ jobs:
       INSTANCE: ${{ secrets.CLOUD_SQL_INSTANCES }}
       APP_PROJECT: ${{ secrets.PROJECT_ID }}
       DATABASE: ${{ vars.MIGRATION_DATABASE }}
-      MAINTENANCE_JOB: ctb-db-migration-job-id
-      MAINTENANCE_REGION: ${{ vars.MIGRATION_MAINTENANCE_REGION }}
+      MIGRATION_JOB: ctb-db-migration-job-id
+      MIGRATION_REGION: ${{ vars.MIGRATION_REGION }}
 
     steps:
       - uses: "actions/checkout@v4"
@@ -78,8 +78,8 @@ jobs:
         shell: bash
         run: |
           : "${APP_PROJECT:?Missing PROJECT_ID}" "${DATABASE:?Missing MIGRATION_DATABASE}"
-          : "${MAINTENANCE_JOB:?No automated maintenance job configured; refusing to migrate}"
-          : "${MAINTENANCE_REGION:?Missing MIGRATION_MAINTENANCE_REGION}"
+          : "${MIGRATION_JOB:?No migration controller job configured; refusing to migrate}"
+          : "${MIGRATION_REGION:?Missing MIGRATION_REGION}"
           if [[ ! "$INSTANCE" =~ ^[a-z0-9.-]+:[a-z0-9-]+:[a-z0-9-]+$ || ! "$DATABASE" =~ ^[A-Za-z0-9_-]+$ ]]; then
             echo "::error::Expected one Cloud SQL connection name and one CTB database name."
             exit 1

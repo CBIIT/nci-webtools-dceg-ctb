@@ -71,7 +71,7 @@ class CleanupTests(unittest.TestCase):
             return io.BytesIO(json.dumps(result).encode())
 
         self.http.side_effect = fake_http
-        env = dict(self.env, APP_PROJECT="app", MAINTENANCE_REGION="region", MAINTENANCE_JOB="ctb-control")
+        env = dict(self.env, APP_PROJECT="app", MIGRATION_REGION="region", MIGRATION_JOB="ctb-control")
         with patch.dict(gate.os.environ, env, clear=True):
             gate.main()
         self.assertEqual(exchanges, [])
