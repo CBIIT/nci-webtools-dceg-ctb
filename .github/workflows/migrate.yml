@@ -40,11 +40,11 @@ jobs:
           HAS_MIGRATION_REGION: ${{ vars.MIGRATION_REGION != '' }}
         run: |
           missing=()
-          required=(PROJECT_ID WORKLOAD_IDENTITY_PROVIDER SERVICE_ACCOUNT CLOUD_SQL_INSTANCES ENV_FILE MIGRATION_DATABASE)
+          required=(PROJECT_ID WORKLOAD_IDENTITY_PROVIDER SERVICE_ACCOUNT CLOUD_SQL_INSTANCES ENV_FILE)
           if [[ "$MIGRATION_MODE" == online ]]; then
             required+=(GCP_DEV_PROJECT_ID)
           else
-            required+=(MIGRATION_REGION)
+            required+=(MIGRATION_DATABASE MIGRATION_REGION)
           fi
           for name in "${required[@]}"; do
             if [[ "$(printenv "HAS_$name")" != true ]]; then missing+=("$name"); fi
@@ -72,7 +72,7 @@ jobs:
     env:
       INSTANCE: ${{ secrets.CLOUD_SQL_INSTANCES }}
       APP_PROJECT: ${{ secrets.PROJECT_ID }}
-      DATABASE: ${{ vars.MIGRATION_DATABASE }}
+      DATABASE: ${{ inputs.environment == 'dev' && 'ctb' || vars.MIGRATION_DATABASE }}
       MIGRATION_JOB: ctb-db-migration-job-id
       MIGRATION_REGION: ${{ vars.MIGRATION_REGION }}
 

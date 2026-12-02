@@ -114,13 +114,14 @@ class MigrationGatesTest < Minitest::Test
     flags = checks.keys.to_h { |k| [k, "true"] }
     assert_equal "inputs.operation == 'migrate'", migrate.fetch("if")
     args = ["bash", "-eo", "pipefail", "-c", gate.fetch("run")]
-    {"online" => "MIGRATION_REGION", "controller" => "GCP_DEV_PROJECT_ID"}.each do |mode, unused|
-      env = flags.merge("GITHUB_STEP_SUMMARY" => @output, "MIGRATION_MODE" => mode, "HAS_#{unused}" => "false")
+    {"online" => %w[MIGRATION_DATABASE MIGRATION_REGION], "controller" => %w[GCP_DEV_PROJECT_ID]}.each do |mode, unused|
+      env = flags.merge("GITHUB_STEP_SUMMARY" => @output, "MIGRATION_MODE" => mode)
+      unused.each { |name| env["HAS_#{name}"] = "false" }
       _, status = Open3.capture2e(env, *args)
       assert status.success?
       log, status = Open3.capture2e(env.merge(flags.transform_values { "false" }), *args)
       refute status.success?
-      assert_equal (settings.map(&:last) - [unused]).sort, log.split("Missing or empty GitHub settings: ").last.split.sort
+      assert_equal (settings.map(&:last) - unused).sort, log.split("Missing or empty GitHub settings: ").last.split.sort
     end
   end
 

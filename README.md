@@ -16,7 +16,7 @@ image locally from the pinned Django 5.2 release merged in
 [PR #15](https://github.com/CBIIT/nci-webtools-dceg-ctb/pull/15), not from
 the running website or the older Django release on `main`.
 
-1. Set the `dev` environment's `MIGRATION_DATABASE` to the confirmed CTB schema.
+1. Dev uses the fixed MySQL schema `ctb`; no GitHub Actions variables are needed.
    The workflow reuses the existing deployment secrets and the repository's
    `GCP_DEV_PROJECT_ID`; both the app and SQL projects must match the latter.
 2. Select `dev` and run `check-configuration` first. Once ready, select a reviewed
@@ -34,7 +34,7 @@ the running website or the older Django release on `main`.
 |---|---|
 | Secrets `PROJECT_ID`, `WORKLOAD_IDENTITY_PROVIDER`, `SERVICE_ACCOUNT` | Dev or other selected app project, federation provider, and dispatcher identity |
 | Secrets `CLOUD_SQL_INSTANCES`, `ENV_FILE` | **One** approved `project:region:instance` and the matching CTB runtime config; never print the file |
-| Variable `MIGRATION_DATABASE` | Approved MySQL schema, matching CTB's effective `DATABASE_NAME` |
+| Variable `MIGRATION_DATABASE` (non-dev only) | Approved MySQL schema, matching CTB's effective `DATABASE_NAME`; dev always checks against `ctb` |
 | Secret `GCP_DEV_PROJECT_ID` (dev only) | Existing independent dev project reference, checked before authentication |
 | Variable `MIGRATION_REGION` (non-dev only) | Region of the Cloud Run Job `ctb-db-migration-job-id` in the selected environment's app project |
 
@@ -85,15 +85,15 @@ Review the adapter's required network, secret bindings, and IAM separately
 before using it; discovery does not verify image contents, access or fencing.
 The workflow, not this setup script, executes the deployed job later.
 
-Before the workflow is registered, list just the names on the `dev` environment:
+Before the workflow is registered, check the `dev` environment's secret names
+and the repository's dev project secret without reading their values:
 
 ```bash
 gh secret list --repo CBIIT/nci-webtools-dceg-ctb --env dev --json name --jq '.[].name'
-gh variable list --repo CBIIT/nci-webtools-dceg-ctb --env dev --json name --jq '.[].name'
+gh secret list --repo CBIIT/nci-webtools-dceg-ctb --json name --jq '.[] | select(.name == "GCP_DEV_PROJECT_ID") | .name'
 ```
 
-These commands list environment-level settings only. The workflow presence check
-sees the effective GitHub contexts, including eligible repository/organization
+The workflow presence check sees the effective GitHub contexts, including eligible organization
 settings. It cannot inspect `ENV_FILE` contents, prove IAM permissions, or
 confirm the controller's executable is installed.
 
@@ -181,7 +181,9 @@ shared instance or kill unrelated sessions.
 #### Run the migration scenarios locally
 
 From the PR checkout, run `bash scripts/test-migration-workflow.sh` with
-Python 3.8+ and Ruby with Minitest available. The script runs both suites,
+Python 3.8+ and Ruby with Minitest available. Ruby and Minitest are only for
+this local rehearsal; the migration workflow does not invoke them. The script
+loads Minitest and prints both versions before it runs either suite. It
 prints scenario names and exits nonzero if either suite fails. No credentials,
 Docker daemon, Cloud Run Job or database are needed.
 

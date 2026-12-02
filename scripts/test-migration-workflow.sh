@@ -10,6 +10,11 @@ for tool in python3 ruby; do
   fi
 done
 
+if ! ruby -rminitest -e 'puts "Ruby #{RUBY_VERSION}; Minitest #{Minitest::VERSION}"'; then
+  printf '%s\n' 'Local rehearsal requires Minitest for the ruby on PATH. The migration workflow does not use Ruby.' >&2
+  exit 1
+fi
+
 status=0
 printf '\n%s\n' '1. Cloud Run execution discovery, GitHub ownership and cancellation'
 python3 -B .github/tests/test_cleanup_executions.py -b -v || status=1
