@@ -6,6 +6,11 @@ on:
         description: "Target GitHub environment"
         type: environment
         required: true
+      schema:
+        description: "MySQL schema (use ctb for dev)"
+        type: string
+        required: true
+        default: ctb
       operation:
         description: "Check settings only, or perform the migration"
         type: choice
@@ -72,7 +77,7 @@ jobs:
     env:
       INSTANCE: ${{ secrets.CLOUD_SQL_INSTANCES }}
       APP_PROJECT: ${{ secrets.PROJECT_ID }}
-      DATABASE: ${{ inputs.environment == 'dev' && 'ctb' || vars.MIGRATION_DATABASE }}
+      DATABASE: ${{ inputs.schema }}
       MIGRATION_JOB: ctb-db-migration-job-id
       MIGRATION_REGION: ${{ vars.MIGRATION_REGION }}
 
@@ -86,8 +91,9 @@ jobs:
         shell: bash
         env:
           DEV_PROJECT: ${{ env.MIGRATION_MODE == 'online' && secrets.GCP_DEV_PROJECT_ID || '' }}
+          APPROVED_DATABASE: ${{ vars.MIGRATION_DATABASE }}
         run: |
-          : "${APP_PROJECT:?Missing PROJECT_ID}" "${DATABASE:?Missing MIGRATION_DATABASE}"
+          : "${APP_PROJECT:?Missing PROJECT_ID}" "${DATABASE:?Enter the MySQL schema in Run workflow}"
           if [[ ! "$INSTANCE" =~ ^[a-z0-9.-]+:[a-z0-9-]+:[a-z0-9-]+$ || ! "$DATABASE" =~ ^[A-Za-z0-9_-]+$ ]]; then
             echo "::error::Expected one Cloud SQL connection name and one CTB database name."
             exit 1
@@ -99,6 +105,10 @@ jobs:
             fi
           else
             : "${MIGRATION_JOB:?Missing controller job}" "${MIGRATION_REGION:?Missing MIGRATION_REGION}"
+            if [[ "$DATABASE" != "$APPROVED_DATABASE" ]]; then
+              echo "::error::The entered schema must match this environment's MIGRATION_DATABASE."
+              exit 1
+            fi
           fi
 
       - name: Check out the reviewed CTB Django 5.2 release

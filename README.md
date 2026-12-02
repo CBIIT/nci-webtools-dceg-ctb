@@ -16,7 +16,8 @@ image locally from the pinned Django 5.2 release merged in
 [PR #15](https://github.com/CBIIT/nci-webtools-dceg-ctb/pull/15), not from
 the running website or the older Django release on `main`.
 
-1. Dev uses the fixed MySQL schema `ctb`; no GitHub Actions variables are needed.
+1. In **Run workflow**, the **MySQL schema (use ctb for dev)** field is editable
+   and defaults to `ctb`. Leave it at `ctb` for dev; no GitHub Actions variables are needed.
    The workflow reuses the existing deployment secrets and the repository's
    `GCP_DEV_PROJECT_ID`; both the app and SQL projects must match the latter.
 2. Select `dev` and run `check-configuration` first. Once ready, select a reviewed
@@ -34,7 +35,7 @@ the running website or the older Django release on `main`.
 |---|---|
 | Secrets `PROJECT_ID`, `WORKLOAD_IDENTITY_PROVIDER`, `SERVICE_ACCOUNT` | Dev or other selected app project, federation provider, and dispatcher identity |
 | Secrets `CLOUD_SQL_INSTANCES`, `ENV_FILE` | **One** approved `project:region:instance` and the matching CTB runtime config; never print the file |
-| Variable `MIGRATION_DATABASE` (non-dev only) | Approved MySQL schema, matching CTB's effective `DATABASE_NAME`; dev always checks against `ctb` |
+| Variable `MIGRATION_DATABASE` (non-dev only) | The entered schema must match this approved value. In every tier, the workflow also verifies the schema against CTB's configuration and the connected database before backup. |
 | Secret `GCP_DEV_PROJECT_ID` (dev only) | Existing independent dev project reference, checked before authentication |
 | Variable `MIGRATION_REGION` (non-dev only) | Region of the Cloud Run Job `ctb-db-migration-job-id` in the selected environment's app project |
 

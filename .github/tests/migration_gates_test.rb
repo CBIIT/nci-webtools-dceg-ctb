@@ -183,6 +183,24 @@ class MigrationGatesTest < Minitest::Test
     refute File.exist?(@calls)
   end
 
+  def test_dispatch_schema_is_editable_but_cannot_override_a_non_dev_approval
+    gate = STEPS.find { |s| s["id"] == "target" }
+    assert_equal "${{ inputs.schema }}", JOBS.fetch("Migrate").fetch("env").fetch("DATABASE")
+    assert_equal "${{ vars.MIGRATION_DATABASE }}", gate.fetch("env").fetch("APPROVED_DATABASE")
+    dev = {"MIGRATION_MODE" => "online", "APP_PROJECT" => "sql-project", "DEV_PROJECT" => "sql-project"}
+    [
+      [dev.merge("DATABASE" => "alternate_schema", "APPROVED_DATABASE" => ""), true],
+      [dev.merge("DATABASE" => ""), false],
+      [dev.merge("DATABASE" => "not a schema"), false],
+      [{"DATABASE" => "ctb", "APPROVED_DATABASE" => "other_schema"}, false],
+      [{"DATABASE" => "other_schema", "APPROVED_DATABASE" => "other_schema"}, true]
+    ].each do |env, expected|
+      _, status = Open3.capture2e(@env.merge(env), "bash", "-ec", gate.fetch("run"))
+      assert_equal expected, status.success?, env.inspect
+    end
+    refute File.exist?(@calls)
+  end
+
   def test_online_run_requires_verified_target_and_fresh_backup_with_no_controller_or_recovery_calls
     extra = {"MIGRATION_MODE" => "online", "MIGRATION_JOB" => "", "MIGRATION_REGION" => ""}
     assert_equal "done", gate_sequence(extra)
