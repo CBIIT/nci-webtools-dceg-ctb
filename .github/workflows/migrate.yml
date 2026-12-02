@@ -9,8 +9,11 @@ on:
         default: dev
         options:
           - dev
+          - qa
+          - stage
+          - prod
       operation:
-        description: "Check settings only, or perform the migration"
+        description: "Check settings for the selected tier, or migrate dev only"
         type: choice
         required: true
         default: check-configuration
@@ -23,42 +26,74 @@ env:
   CLOUD_SQL_PROXY_VERSION: v2.14.1
 
 jobs:
+  tier:
+    name: Verify the selected GitHub environment
+    permissions:
+      actions: read
+    runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.lookup.outputs.name }}
+    steps:
+      - id: lookup
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TIER: ${{ inputs.environment }}
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          case "$TIER" in
+            dev|qa|stage|prod) ;;
+            *) echo "::error::Unsupported CTB tier. Choose dev, qa, stage, or prod."; exit 1 ;;
+          esac
+          if ! names=$(gh api --paginate "repos/$GITHUB_REPOSITORY/environments?per_page=100" --jq '.environments[].name'); then
+            echo "::error::Could not list GitHub environments in $GITHUB_REPOSITORY. Check the Actions token's read access and retry."
+            exit 1
+          fi
+          if ! grep -Fxq -- "$TIER" <<< "$names"; then
+            echo "::error::GitHub environment '$TIER' is not configured in $GITHUB_REPOSITORY. Ask a repository admin to configure it under Settings > Environments before retrying."
+            exit 1
+          fi
+          case "$OPERATION:$TIER" in
+            check-configuration:*|migrate:dev) ;;
+            migrate:*) echo "::error::GitHub environment '$TIER' exists, but database migrations are enabled only for dev. Select check-configuration instead."; exit 1 ;;
+            *) echo "::error::Choose check-configuration or migrate."; exit 1 ;;
+          esac
+          printf 'name=%s\n' "$TIER" >> "$GITHUB_OUTPUT"
+
   configuration:
     name: Check required settings (names only)
+    needs: tier
     permissions: {}
     runs-on: ubuntu-latest
-    environment: dev
+    environment: ${{ needs.tier.outputs.name }}
     steps:
       - name: Report missing settings without exposing values
         shell: bash
         env:
-          REQUESTED_ENVIRONMENT: ${{ inputs.environment }}
+          TIER: ${{ needs.tier.outputs.name }}
           HAS_PROJECT_ID: ${{ secrets.PROJECT_ID != '' }}
-          HAS_GCP_DEV_PROJECT_ID: ${{ secrets.GCP_DEV_PROJECT_ID != '' }}
+          HAS_GCP_DEV_PROJECT_ID: ${{ needs.tier.outputs.name == 'dev' && secrets.GCP_DEV_PROJECT_ID != '' }}
           HAS_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.WORKLOAD_IDENTITY_PROVIDER != '' }}
           HAS_SERVICE_ACCOUNT: ${{ secrets.SERVICE_ACCOUNT != '' }}
           HAS_CLOUD_SQL_INSTANCES: ${{ secrets.CLOUD_SQL_INSTANCES != '' }}
           HAS_ENV_FILE: ${{ secrets.ENV_FILE != '' }}
         run: |
-          if [[ "$REQUESTED_ENVIRONMENT" != dev ]]; then
-            echo "::error::This workflow supports only the dev environment."
-            exit 1
-          fi
           missing=()
-          required=(PROJECT_ID GCP_DEV_PROJECT_ID WORKLOAD_IDENTITY_PROVIDER SERVICE_ACCOUNT CLOUD_SQL_INSTANCES ENV_FILE)
+          required=(PROJECT_ID WORKLOAD_IDENTITY_PROVIDER SERVICE_ACCOUNT CLOUD_SQL_INSTANCES ENV_FILE)
+          if [[ "$TIER" == dev ]]; then required+=(GCP_DEV_PROJECT_ID); fi
           for name in "${required[@]}"; do
             if [[ "$(printenv "HAS_$name")" != true ]]; then missing+=("$name"); fi
           done
           if (( ${#missing[@]} )); then
-            echo "::error::Missing or empty GitHub settings: ${missing[*]}"
-            echo "Missing or empty GitHub settings: ${missing[*]}" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Missing or empty GitHub settings for $TIER: ${missing[*]}"
+            echo "Missing or empty GitHub settings for $TIER: ${missing[*]}" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          echo "All required dev settings are present. Values and cloud access were not verified." >> "$GITHUB_STEP_SUMMARY"
+          echo "All required settings for $TIER are present. Values and cloud access were not verified." >> "$GITHUB_STEP_SUMMARY"
 
   Migrate:
-    needs: configuration
-    if: inputs.operation == 'migrate'
+    needs: [tier, configuration]
+    if: inputs.operation == 'migrate' && needs.tier.outputs.name == 'dev'
     concurrency:
       group: ctb-database-migration
       cancel-in-progress: false
@@ -66,7 +101,7 @@ jobs:
       contents: "read"
       id-token: "write"
     runs-on: ubuntu-latest
-    environment: dev
+    environment: ${{ needs.tier.outputs.name }}
     env:
       INSTANCE: ${{ secrets.CLOUD_SQL_INSTANCES }}
       APP_PROJECT: ${{ secrets.PROJECT_ID }}
