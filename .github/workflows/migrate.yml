@@ -4,8 +4,11 @@ on:
     inputs:
       environment:
         description: "Target GitHub environment"
-        type: environment
+        type: choice
         required: true
+        default: dev
+        options:
+          - dev
       schema:
         description: "MySQL schema (use ctb for dev)"
         type: string
@@ -23,34 +26,31 @@ on:
 env:
   TZ: America/New_York
   CLOUD_SQL_PROXY_VERSION: v2.14.1
-  MIGRATION_MODE: ${{ inputs.environment == 'dev' && 'online' || 'controller' }}
 
 jobs:
   configuration:
     name: Check required settings (names only)
     permissions: {}
     runs-on: ubuntu-latest
-    environment: ${{ inputs.environment }}
+    environment: dev
     steps:
       - name: Report missing settings without exposing values
         shell: bash
         env:
+          REQUESTED_ENVIRONMENT: ${{ inputs.environment }}
           HAS_PROJECT_ID: ${{ secrets.PROJECT_ID != '' }}
           HAS_GCP_DEV_PROJECT_ID: ${{ secrets.GCP_DEV_PROJECT_ID != '' }}
           HAS_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.WORKLOAD_IDENTITY_PROVIDER != '' }}
           HAS_SERVICE_ACCOUNT: ${{ secrets.SERVICE_ACCOUNT != '' }}
           HAS_CLOUD_SQL_INSTANCES: ${{ secrets.CLOUD_SQL_INSTANCES != '' }}
           HAS_ENV_FILE: ${{ secrets.ENV_FILE != '' }}
-          HAS_MIGRATION_DATABASE: ${{ vars.MIGRATION_DATABASE != '' }}
-          HAS_MIGRATION_REGION: ${{ vars.MIGRATION_REGION != '' }}
         run: |
-          missing=()
-          required=(PROJECT_ID WORKLOAD_IDENTITY_PROVIDER SERVICE_ACCOUNT CLOUD_SQL_INSTANCES ENV_FILE)
-          if [[ "$MIGRATION_MODE" == online ]]; then
-            required+=(GCP_DEV_PROJECT_ID)
-          else
-            required+=(MIGRATION_DATABASE MIGRATION_REGION)
+          if [[ "$REQUESTED_ENVIRONMENT" != dev ]]; then
+            echo "::error::This workflow supports only the dev environment."
+            exit 1
           fi
+          missing=()
+          required=(PROJECT_ID GCP_DEV_PROJECT_ID WORKLOAD_IDENTITY_PROVIDER SERVICE_ACCOUNT CLOUD_SQL_INSTANCES ENV_FILE)
           for name in "${required[@]}"; do
             if [[ "$(printenv "HAS_$name")" != true ]]; then missing+=("$name"); fi
           done
@@ -59,27 +59,23 @@ jobs:
             echo "Missing or empty GitHub settings: ${missing[*]}" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          echo "All required settings for ${MIGRATION_MODE} migration are present. Values and cloud access were not verified." >> "$GITHUB_STEP_SUMMARY"
+          echo "All required dev settings are present. Values and cloud access were not verified." >> "$GITHUB_STEP_SUMMARY"
 
   Migrate:
     needs: configuration
     if: inputs.operation == 'migrate'
-    # Environments can point to the same SQL instance. Checks alone do not take this lock.
     concurrency:
       group: ctb-database-migration
       cancel-in-progress: false
     permissions:
-      actions: read
       contents: "read"
       id-token: "write"
     runs-on: ubuntu-latest
-    environment: ${{ inputs.environment }}
+    environment: dev
     env:
       INSTANCE: ${{ secrets.CLOUD_SQL_INSTANCES }}
       APP_PROJECT: ${{ secrets.PROJECT_ID }}
       DATABASE: ${{ inputs.schema }}
-      MIGRATION_JOB: ctb-db-migration-job-id
-      MIGRATION_REGION: ${{ vars.MIGRATION_REGION }}
 
     steps:
       - uses: "actions/checkout@v4"
@@ -87,32 +83,22 @@ jobs:
           persist-credentials: false
 
       - id: target
-        name: Require an explicit target for the selected mode
+        name: Require the confirmed dev app and SQL project
         shell: bash
         env:
-          DEV_PROJECT: ${{ env.MIGRATION_MODE == 'online' && secrets.GCP_DEV_PROJECT_ID || '' }}
-          APPROVED_DATABASE: ${{ vars.MIGRATION_DATABASE }}
+          DEV_PROJECT: ${{ secrets.GCP_DEV_PROJECT_ID }}
         run: |
           : "${APP_PROJECT:?Missing PROJECT_ID}" "${DATABASE:?Enter the MySQL schema in Run workflow}"
           if [[ ! "$INSTANCE" =~ ^[a-z0-9.-]+:[a-z0-9-]+:[a-z0-9-]+$ || ! "$DATABASE" =~ ^[A-Za-z0-9_-]+$ ]]; then
             echo "::error::Expected one Cloud SQL connection name and one CTB database name."
             exit 1
           fi
-          if [[ "$MIGRATION_MODE" == online ]]; then
-            if [[ "$APP_PROJECT" != "${DEV_PROJECT:?Missing GCP_DEV_PROJECT_ID}" || "${INSTANCE%%:*}" != "$DEV_PROJECT" ]]; then
-              echo "::error::Online migration is restricted to the confirmed dev app and SQL project."
-              exit 1
-            fi
-          else
-            : "${MIGRATION_JOB:?Missing controller job}" "${MIGRATION_REGION:?Missing MIGRATION_REGION}"
-            if [[ "$DATABASE" != "$APPROVED_DATABASE" ]]; then
-              echo "::error::The entered schema must match this environment's MIGRATION_DATABASE."
-              exit 1
-            fi
+          if [[ "$APP_PROJECT" != "${DEV_PROJECT:?Missing GCP_DEV_PROJECT_ID}" || "${INSTANCE%%:*}" != "$DEV_PROJECT" ]]; then
+            echo "::error::Online migration is restricted to the confirmed dev app and SQL project."
+            exit 1
           fi
 
       - name: Check out the reviewed CTB Django 5.2 release
-        if: env.MIGRATION_MODE == 'online'
         uses: actions/checkout@v4
         with:
           ref: c5470653fb356f668941fac7af106f3f9a574e64 # NCIATWP-11038, PR 15 merged into dev
@@ -122,12 +108,10 @@ jobs:
       - id: build
         name: Build migration image from the release commit
         shell: bash
-        env:
-          SOURCE_DIR: ${{ env.MIGRATION_MODE == 'online' && 'dev-release' || '.' }}
         run: |
-          sha=$(git -C "$SOURCE_DIR" rev-parse HEAD)
+          sha=$(git -C dev-release rev-parse HEAD)
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          git -C "$SOURCE_DIR" archive --format=tar "$sha" | docker build -t ctb-migrate -
+          git -C dev-release archive --format=tar "$sha" | docker build -t ctb-migrate -
 
       - id: "auth"
         name: "Authenticate to Google Cloud"
@@ -139,15 +123,6 @@ jobs:
 
       - name: "Set up Google Cloud SDK"
         uses: "google-github-actions/setup-gcloud@v2"
-
-      - id: cleanup
-        name: Cancel and verify previous maintenance executions
-        if: env.MIGRATION_MODE == 'controller'
-        timeout-minutes: 5
-        env:
-          DISPATCHER: ${{ secrets.SERVICE_ACCOUNT }}
-          GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/cleanup_executions.py
 
       - name: Generate .env file
         env:
@@ -188,17 +163,6 @@ jobs:
               if cursor.fetchone()[0] != os.environ["DATABASE"]:
                   raise SystemExit("Connected to an unexpected database")'
 
-      - id: fence
-        name: Block new CTB writes for this run
-        if: env.MIGRATION_MODE == 'controller'
-        run: bash .github/scripts/migration-maintenance.sh enter
-
-      - id: drain
-        name: Confirm existing CTB writers have drained before backup
-        if: env.MIGRATION_MODE == 'controller'
-        timeout-minutes: 2
-        run: bash .github/scripts/migration-maintenance.sh drain
-
       - id: backup
         name: Create and verify a successful on-demand backup for this attempt
         run: bash .github/scripts/migration-backup.sh
@@ -216,11 +180,6 @@ jobs:
                     python3 manage.py showmigrations --settings=ctb.settings' \
             2>&1 | tee migrate.log
 
-      - id: resume
-        name: Release maintenance only after migration checks succeed
-        if: env.MIGRATION_MODE == 'controller'
-        run: bash .github/scripts/migration-maintenance.sh leave
-
       - name: Cloud SQL Auth Proxy logs
         if: always()
         run: cat proxy.log || true
@@ -232,11 +191,6 @@ jobs:
           BACKUP_DESCRIPTION: ${{ steps.backup.outputs.description }}
           BACKUP_OUTCOME: ${{ steps.backup.outcome }}
           MIGRATE_OUTCOME: ${{ steps.migrate.outcome }}
-          FENCE_OUTCOME: ${{ steps.fence.outcome }}
-          CLEANUP_OUTCOME: ${{ steps.cleanup.outcome }}
-          DRAIN_OUTCOME: ${{ steps.drain.outcome }}
-          RESUME_OUTCOME: ${{ steps.resume.outcome }}
-          TARGET_ENV: ${{ inputs.environment }}
           RELEASE_SHA: ${{ steps.build.outputs.sha }}
           VERIFY_OUTCOME: ${{ steps.verify.outcome }}
         run: |
@@ -244,30 +198,18 @@ jobs:
             echo "## Django migrations"
             echo "| | |"
             echo "|---|---|"
-            echo "| Environment | \`${TARGET_ENV}\` |"
+            echo '| Environment | `dev` |'
             echo "| Branch | \`${GITHUB_REF_NAME}\` |"
             echo "| Workflow commit | \`${GITHUB_SHA::7}\` |"
             echo "| Migration source commit | \`${RELEASE_SHA:-not built}\` |"
             echo "| Triggered by | @${GITHUB_ACTOR} |"
             echo "| Cloud SQL Proxy | \`${CLOUD_SQL_PROXY_VERSION}\` |"
-            echo "| Migration mode | ${MIGRATION_MODE} |"
             echo "| Connected target verified | ${VERIFY_OUTCOME:-not run} |"
-            if [[ "$MIGRATION_MODE" == controller ]]; then
-              echo "| Maintenance owner | \`${GITHUB_REPOSITORY}/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}\` |"
-              echo "| Previous executions stopped | ${CLEANUP_OUTCOME:-not run} |"
-              echo "| Block new writes | ${FENCE_OUTCOME:-not run} |"
-              echo "| Confirm drain (2 min deadline) | ${DRAIN_OUTCOME:-not run} |"
-              echo "| Resume writers | ${RESUME_OUTCOME:-not run} |"
-            fi
             echo "| Backup | ${BACKUP_OUTCOME:-not run} |"
             echo "| Backup ID | \`${BACKUP_ID:-n/a}\` |"
             echo "| Backup description | ${BACKUP_DESCRIPTION:-n/a} |"
             echo "| Migration result | ${MIGRATE_OUTCOME:-not run} |"
             echo "| Finished | $(date '+%Y-%m-%d %H:%M:%S %Z') |"
-            if [[ "$MIGRATION_MODE" == controller && "$FENCE_OUTCOME" != skipped && "$RESUME_OUTCOME" != success ]]; then
-              echo
-              echo "**Maintenance may still be active. Inspect the control before retrying or reopening access.**"
-            fi
             if [ -f migrate.log ]; then
               echo
               echo "<details><summary>Migration output</summary>"
