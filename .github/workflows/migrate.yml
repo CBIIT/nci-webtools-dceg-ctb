@@ -9,11 +9,6 @@ on:
         default: dev
         options:
           - dev
-      schema:
-        description: "MySQL schema (use ctb for dev)"
-        type: string
-        required: true
-        default: ctb
       operation:
         description: "Check settings only, or perform the migration"
         type: choice
@@ -75,7 +70,6 @@ jobs:
     env:
       INSTANCE: ${{ secrets.CLOUD_SQL_INSTANCES }}
       APP_PROJECT: ${{ secrets.PROJECT_ID }}
-      DATABASE: ${{ inputs.schema }}
 
     steps:
       - uses: "actions/checkout@v4"
@@ -88,9 +82,9 @@ jobs:
         env:
           DEV_PROJECT: ${{ secrets.GCP_DEV_PROJECT_ID }}
         run: |
-          : "${APP_PROJECT:?Missing PROJECT_ID}" "${DATABASE:?Enter the MySQL schema in Run workflow}"
-          if [[ ! "$INSTANCE" =~ ^[a-z0-9.-]+:[a-z0-9-]+:[a-z0-9-]+$ || ! "$DATABASE" =~ ^[A-Za-z0-9_-]+$ ]]; then
-            echo "::error::Expected one Cloud SQL connection name and one CTB database name."
+          : "${APP_PROJECT:?Missing PROJECT_ID}"
+          if [[ ! "$INSTANCE" =~ ^[a-z0-9.-]+:[a-z0-9-]+:[a-z0-9-]+$ ]]; then
+            echo "::error::Expected one Cloud SQL connection name."
             exit 1
           fi
           if [[ "$APP_PROJECT" != "${DEV_PROJECT:?Missing GCP_DEV_PROJECT_ID}" || "${INSTANCE%%:*}" != "$DEV_PROJECT" ]]; then
@@ -151,16 +145,31 @@ jobs:
           docker run --rm --network none --hostname ctb-migrate --add-host ctb-migrate:127.0.0.1 \
             -v /cloudsql:/cloudsql:ro \
             -v "$RUNNER_TEMP/ctb-migrate.env:/app/.env:ro" \
-            -e INSTANCE -e DATABASE ctb-migrate python3 -c '
+            -e INSTANCE ctb-migrate python3 -c '
           import os
+          import re
+          import warnings
+          from pathlib import Path
           from django.db import connection
+          from dotenv import parse_dotenv
+
+          try:
+              with warnings.catch_warnings():
+                  warnings.simplefilter("error", SyntaxWarning)
+                  database = parse_dotenv(Path("/app/.env").read_text()).get("DATABASE_NAME", "")
+          except SyntaxWarning:
+              raise SystemExit("Malformed entry in ENV_FILE; refusing to migrate") from None
+          if not re.fullmatch(r"[A-Za-z0-9_-]+", database):
+              raise SystemExit("Missing or invalid DATABASE_NAME in ENV_FILE; refusing to migrate")
+          print(f"::add-mask::{database}", flush=True)
+
           db = connection.settings_dict
           if (connection.vendor != "mysql" or db["HOST"] != "/cloudsql/" + os.environ["INSTANCE"]
-                  or db["NAME"] != os.environ["DATABASE"]):
-              raise SystemExit("CTB settings do not match the backup instance and selected database")
+                  or db["NAME"] != database):
+              raise SystemExit("CTB settings do not match the backup instance and ENV_FILE database")
           with connection.cursor() as cursor:
               cursor.execute("SELECT DATABASE()")
-              if cursor.fetchone()[0] != os.environ["DATABASE"]:
+              if cursor.fetchone()[0] != database:
                   raise SystemExit("Connected to an unexpected database")'
 
       - id: backup

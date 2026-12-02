@@ -11,7 +11,6 @@ Run job, downtime, or GitHub Actions variables are needed.
 | --- | --- |
 | Use workflow from | `main` |
 | Target GitHub environment | `dev` (the only option) |
-| MySQL schema (use ctb for dev) | Leave the editable default `ctb` |
 | Check settings only, or perform the migration | `check-configuration` for a check only; `migrate` to back up and migrate |
 
 1. Run `check-configuration` first. The summary lists missing or empty secret
@@ -20,9 +19,11 @@ Run job, downtime, or GitHub Actions variables are needed.
 2. When ready, choose `migrate` and click **Run workflow**. The workflow builds
    the migration image from the reviewed Django 5.2 release in
    [PR #15](https://github.com/CBIIT/nci-webtools-dceg-ctb/pull/15). Before
-   backup, it checks that both projects match `GCP_DEV_PROJECT_ID` and that the
-   MySQL socket, Django settings, and `SELECT DATABASE()` match the target.
-   The entered schema is a check, not an override of the application's database.
+   backup, it checks that both projects match `GCP_DEV_PROJECT_ID` and that Django
+   uses the expected MySQL socket. The schema comes from `DATABASE_NAME` in the
+   dev `ENV_FILE` secret; there is no prompt or default. The workflow stops if
+   the name is missing, empty, invalid, or differs from Django's configured
+   database or the live connection's `SELECT DATABASE()`.
 3. The workflow requires one `SUCCESSFUL` Cloud SQL backup ID for this run
    attempt before it runs `migrate --noinput`, `migrate --check`, and
    `showmigrations`. Check the Actions summary for the release commit, backup ID,
