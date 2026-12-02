@@ -8,8 +8,10 @@ require "shellwords"
 
 class MigrationGatesTest < Minitest::Test
   ROOT = File.expand_path("../..", __dir__)
-  JOBS = YAML.load_file(File.join(ROOT, ".github/workflows/migrate.yml")).fetch("jobs")
+  WORKFLOW = YAML.load_file(File.join(ROOT, ".github/workflows/migrate.yml"))
+  JOBS = WORKFLOW.fetch("jobs")
   STEPS = JOBS.fetch("Migrate").fetch("steps")
+  CONTROLLER_ONLY = "env.MIGRATION_MODE == 'controller'"
   CONTROLLER = File.join(ROOT, "scripts/migration_controller.py")
 
   def setup
@@ -20,6 +22,7 @@ class MigrationGatesTest < Minitest::Test
     @env = {
       "PATH" => "#{@tmp}:#{ENV.fetch("PATH")}", "CALLS" => @calls,
       "GITHUB_OUTPUT" => @output, "INSTANCE" => "sql-project:region:instance",
+      "MIGRATION_MODE" => "controller",
       "APP_PROJECT" => "app-project", "DATABASE" => "ctb", "MIGRATION_JOB" => JOBS.fetch("Migrate").fetch("env").fetch("MIGRATION_JOB"),
       "MIGRATION_REGION" => "region", "GITHUB_REPOSITORY" => "org/repo",
       "GITHUB_RUN_ID" => "42", "GITHUB_RUN_ATTEMPT" => "2", "GITHUB_SHA" => "abc123456",
@@ -56,7 +59,12 @@ class MigrationGatesTest < Minitest::Test
         *) exit 99;;
       esac
     SH
-    stub("docker", 'echo "docker $1" >> "$CALLS"; exit "${DOCKER_RC:-0}"')
+    stub("docker", <<~'SH')
+      if [[ "$*" == *"SELECT DATABASE()"* ]]; then
+        echo verify >> "$CALLS"; exit "${VERIFY_RC:-0}"
+      fi
+      echo "docker $1" >> "$CALLS"; exit "${DOCKER_RC:-0}"
+    SH
   end
 
   def teardown
@@ -70,11 +78,17 @@ class MigrationGatesTest < Minitest::Test
   end
 
   def gate_sequence(extra = {})
-    ids = %w[fence drain backup migrate resume]
+    ids = %w[verify fence drain backup migrate resume]
     steps = STEPS.select { |s| ids.include?(s["id"]) }
     assert_equal ids, steps.map { |s| s.fetch("id") }
     steps.each do |s|
-      assert_nil s["if"], "gate must require successful preceding steps"
+      if %w[fence drain resume].include?(s["id"])
+        assert_equal CONTROLLER_ONLY, s.fetch("if")
+        next if extra["MIGRATION_MODE"] == "online"
+      else
+        assert_nil s["if"], "both modes must require successful preceding steps"
+      end
+      refute s["continue-on-error"]
       _, status = Open3.capture2e(@env.merge("ROWS" => backup_row, "RUNNER_TEMP" => @tmp).merge(extra),
                                   "bash", "-eo", "pipefail", "-c", s.fetch("run"), chdir: @tmp)
       return s.fetch("id") unless status.success?
@@ -100,16 +114,18 @@ class MigrationGatesTest < Minitest::Test
     flags = checks.keys.to_h { |k| [k, "true"] }
     assert_equal "inputs.operation == 'migrate'", migrate.fetch("if")
     args = ["bash", "-eo", "pipefail", "-c", gate.fetch("run")]
-    env = flags.merge("GITHUB_STEP_SUMMARY" => @output)
-    _, status = Open3.capture2e(env, *args)
-    assert status.success?
-    log, status = Open3.capture2e(env.merge(flags.transform_values { "false" }), *args)
-    refute status.success?
-    assert_equal settings.map(&:last).sort, log.split("Missing or empty GitHub settings: ").last.split.sort
+    {"online" => "MIGRATION_REGION", "controller" => "GCP_DEV_PROJECT_ID"}.each do |mode, unused|
+      env = flags.merge("GITHUB_STEP_SUMMARY" => @output, "MIGRATION_MODE" => mode, "HAS_#{unused}" => "false")
+      _, status = Open3.capture2e(env, *args)
+      assert status.success?
+      log, status = Open3.capture2e(env.merge(flags.transform_values { "false" }), *args)
+      refute status.success?
+      assert_equal (settings.map(&:last) - [unused]).sort, log.split("Missing or empty GitHub settings: ").last.split.sort
+    end
   end
 
   def test_missing_maintenance_configuration_stops_before_cloud_calls
-    gate = STEPS.find { |s| s.fetch("name", "") == "Require an explicit target and maintenance control" }
+    gate = STEPS.find { |s| s["id"] == "target" }
     _, status = Open3.capture2e(@env.merge("MIGRATION_JOB" => ""), "bash", "-ec", gate.fetch("run"))
     refute status.success?
     refute File.exist?(@calls)
@@ -120,7 +136,7 @@ class MigrationGatesTest < Minitest::Test
     cleanup = STEPS.fetch(index)
     assert_operator index, :>, STEPS.index { |s| s["id"] == "auth" }
     assert_operator index, :<, STEPS.index { |s| s["name"] == "Start Cloud SQL Auth Proxy" }
-    assert_nil cleanup["if"]
+    assert_equal CONTROLLER_ONLY, cleanup.fetch("if")
     assert_nil cleanup["continue-on-error"]
     assert_operator cleanup.fetch("timeout-minutes"), :>, 0
     assert_operator index, :<, STEPS.index { |s| s["id"] == "fence" }
@@ -132,7 +148,8 @@ class MigrationGatesTest < Minitest::Test
     started = Time.now.to_i
     assert_equal "done", gate_sequence("FIRST_REPORT" => JSON.generate(first))
     assert_equal ["probe sql-project:region:instance ctb org/repo/42/2"] * 2, File.readlines(@env.fetch("PROBES"), chomp: true)
-    calls = File.readlines(@calls)
+    verified, *calls = File.readlines(@calls)
+    assert_equal "verify\n", verified
     assert_match(/--args=enter,sql-project:region:instance,ctb,org\/repo\/42\/2 --wait/, calls[0])
     deadline = calls[1][/--task-timeout=120s --args=drain,sql-project:region:instance,ctb,org\/repo\/42\/2,(\d+) --wait/, 1]
     assert_includes (started + 120)..(Time.now.to_i + 120), Integer(deadline)
@@ -150,6 +167,37 @@ class MigrationGatesTest < Minitest::Test
       assert_equal "backup", gate_sequence("ROWS" => rows)
       refute_match(/docker run|--args=leave/, File.read(@calls))
       refute_match(/^id=/, File.read(@output))
+    end
+  end
+
+  def test_online_exception_is_only_for_dev_and_rejects_mismatched_app_or_sql_projects
+    assert_equal "${{ inputs.environment == 'dev' && 'online' || 'controller' }}", WORKFLOW.fetch("env").fetch("MIGRATION_MODE")
+    gate = STEPS.find { |s| s["id"] == "target" }
+    valid = @env.merge("MIGRATION_MODE" => "online", "MIGRATION_REGION" => "", "MIGRATION_JOB" => "",
+                       "APP_PROJECT" => "sql-project", "DEV_PROJECT" => "sql-project")
+    [{}, {"DEV_PROJECT" => ""}, {"APP_PROJECT" => "other"}, {"INSTANCE" => "other:region:instance"}].each do |extra|
+      _, status = Open3.capture2e(valid.merge(extra), "bash", "-ec", gate.fetch("run"))
+      assert_equal extra.empty?, status.success?, extra.inspect
+    end
+    refute File.exist?(@calls)
+  end
+
+  def test_online_run_requires_verified_target_and_fresh_backup_with_no_controller_or_recovery_calls
+    extra = {"MIGRATION_MODE" => "online", "MIGRATION_JOB" => "", "MIGRATION_REGION" => ""}
+    assert_equal "done", gate_sequence(extra)
+    calls = File.readlines(@calls, chomp: true)
+    assert_equal ["verify", "sql backups create", "sql backups list", "docker run"], calls.map { |c| c.split.first(3).join(" ") }
+    assert_includes File.readlines(@output), "id=123\n"
+    [["verify", {"VERIFY_RC" => "1"}], ["backup", {"CREATE_RC" => "1"}], ["backup", {"ROWS" => backup_row.sub("42/2", "42/1")}],
+     ["backup", {"ROWS" => backup_row.sub("SUCCESSFUL", "RUNNING")}], ["migrate", {"DOCKER_RC" => "1"}]].each do |expected, failure|
+      File.write(@calls, "")
+      File.write(@output, "")
+      assert_equal expected, gate_sequence(extra.merge(failure))
+      log = File.read(@calls)
+      refute_match(/run jobs|restore/, log)
+      refute_includes log, "sql backups" if expected == "verify"
+      refute_includes log, "docker run" unless expected == "migrate"
+      refute_match(/^id=/, File.read(@output)) unless expected == "migrate"
     end
   end
 

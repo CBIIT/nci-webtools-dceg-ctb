@@ -10,14 +10,36 @@ The summary lists every missing or empty GitHub setting by name. This mode does
 not check out code, obtain cloud credentials, contact the controller or database,
 or create a backup. A passing check proves presence, not correctness or access.
 
+**Dev (NCIATWP-11038):** CTB stays online. No Cloud Run Job, controller image,
+region, or maintenance switch is needed. The workflow builds its migration
+image locally from the pinned Django 5.2 release merged in
+[PR #15](https://github.com/CBIIT/nci-webtools-dceg-ctb/pull/15), not from
+the running website or the older Django release on `main`.
+
+1. Set the `dev` environment's `MIGRATION_DATABASE` to the confirmed CTB schema.
+   The workflow reuses the existing deployment secrets and the repository's
+   `GCP_DEV_PROJECT_ID`; both the app and SQL projects must match the latter.
+2. Select `dev` and run `check-configuration` first. Once ready, select a reviewed
+   ref containing this workflow and explicitly choose `migrate`. The runner checks
+   the configured MySQL socket and the connected schema, creates a fresh backup
+   in the SQL-owning project, and records the unique `SUCCESSFUL` ID for this
+   attempt before running `migrate --noinput` and `migrate --check`.
+3. If any step fails, stop and inspect the Actions summary, backup ID and migration
+   log. There is **no automatic restore or retry**. Concurrent authentication writes
+   can conflict with the migration, and MySQL can retain partially applied schema
+   changes. Restoring an instance backup would rewind **every schema**, including
+   writes made after its recovery point.
+
 | Required GitHub settings | What they identify |
 |---|---|
 | Secrets `PROJECT_ID`, `WORKLOAD_IDENTITY_PROVIDER`, `SERVICE_ACCOUNT` | Dev or other selected app project, federation provider, and dispatcher identity |
 | Secrets `CLOUD_SQL_INSTANCES`, `ENV_FILE` | **One** approved `project:region:instance` and the matching CTB runtime config; never print the file |
 | Variable `MIGRATION_DATABASE` | Approved MySQL schema, matching CTB's effective `DATABASE_NAME` |
-| Variable `MIGRATION_REGION` | Region of the Cloud Run Job `ctb-db-migration-job-id` in the selected environment's app project |
+| Secret `GCP_DEV_PROJECT_ID` (dev only) | Existing independent dev project reference, checked before authentication |
+| Variable `MIGRATION_REGION` (non-dev only) | Region of the Cloud Run Job `ctb-db-migration-job-id` in the selected environment's app project |
 
-The workflow uses the same `MIGRATION_JOB` name in every tier; no GitHub
+**Non-dev controller setup (skip for dev).** The workflow uses the same
+`MIGRATION_JOB` name in each controller-backed tier; no GitHub
 job-name variable is needed. From the checkout on a signed-in laptop or in
 Cloud Shell, discover the project, controller region, attached SQL project and
 instance, and schema in one read-only command:
@@ -76,14 +98,16 @@ settings. It cannot inspect `ENV_FILE` contents, prove IAM permissions, or
 confirm the controller's executable is installed.
 
 For **operation: `migrate`**, the same configuration check must pass first.
-Select the protected environment and **a reviewed ref containing both this
-workflow and the intended Django/dependency migrations**. The image comes
-from that commit, not from the running app. For NCIATWP-11038 do not use the
-older Django 3.2 release. Restrict allowed refs and configure environment
-reviewers. The runner checks the actual database and socket before maintenance.
+Restrict allowed refs and configure environment reviewers. For **non-dev**,
+select **a reviewed ref containing both this workflow and the intended
+Django/dependency migrations**. Its migration image comes from that commit.
+For **dev**, the workflow and pinned application release are checked out
+separately; the summary identifies both commits. Update the reviewed release
+pin in the workflow before using the dev path for a different upgrade.
+The runner checks the actual database and socket before backup in either mode.
 Its dispatcher needs backup create/list access in the **SQL-owning project**.
 
-#### Controller handshake
+#### Non-dev controller handshake
 
 GitHub executes the designated Cloud Run Job with `gcloud run jobs execute
 --wait`. Every call carries the same connection, database, and owner
@@ -117,7 +141,7 @@ the new attempt must not take it over. Check-only runs never perform cleanup.
    database before retrying or releasing manually. A restore affects **every
    schema on the instance**; there is no automatic restore.
 
-#### What must be deployed in the controller job
+#### What non-dev environments must deploy in the controller job
 
 Pin a trusted controller image. Set its container `ENTRYPOINT` (or the job's
 `command` array) to `["python3", "/app/scripts/migration_controller.py"]`.
@@ -161,7 +185,8 @@ Python 3.8+ and Ruby with Minitest available. The script runs both suites,
 prints scenario names and exits nonzero if either suite fails. No credentials,
 Docker daemon, Cloud Run Job or database are needed.
 
-The old-drain scenario exercises the cleanup entrypoint: Cloud Run reports an
+The dev scenarios cover target mismatch, backup failures, and online migration
+with no controller calls. The non-dev old-drain scenario exercises the cleanup entrypoint: Cloud Run reports an
 active `drain`, GitHub confirms the exact previous run and attempt completed,
 and the test expects cancellation, terminal confirmation, and a final inventory.
 Other scenarios cover empty or ambiguous inventory, an active or unrelated
