@@ -1,0 +1,266 @@
+name: Run Django Migrations
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target GitHub environment"
+        type: choice
+        required: true
+        default: dev
+        options:
+          - dev
+          - qa
+          - stage
+          - prod
+      operation:
+        description: "Check settings for the selected tier, or migrate dev only"
+        type: choice
+        required: true
+        default: check-configuration
+        options:
+          - check-configuration
+          - migrate
+
+env:
+  TZ: America/New_York
+  CLOUD_SQL_PROXY_VERSION: v2.14.1
+
+jobs:
+  tier:
+    name: Verify the selected GitHub environment
+    permissions:
+      actions: read
+    runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.lookup.outputs.name }}
+    steps:
+      - id: lookup
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TIER: ${{ inputs.environment }}
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          case "$TIER" in
+            dev|qa|stage|prod) ;;
+            *) echo "::error::Unsupported CTB tier. Choose dev, qa, stage, or prod."; exit 1 ;;
+          esac
+          if ! names=$(gh api --paginate "repos/$GITHUB_REPOSITORY/environments?per_page=100" --jq '.environments[].name'); then
+            echo "::error::Could not list GitHub environments in $GITHUB_REPOSITORY. Check the Actions token's read access and retry."
+            exit 1
+          fi
+          if ! grep -Fxq -- "$TIER" <<< "$names"; then
+            echo "::error::GitHub environment '$TIER' is not configured in $GITHUB_REPOSITORY. Ask a repository admin to configure it under Settings > Environments before retrying."
+            exit 1
+          fi
+          case "$OPERATION:$TIER" in
+            check-configuration:*|migrate:dev) ;;
+            migrate:*) echo "::error::GitHub environment '$TIER' exists, but database migrations are enabled only for dev. Select check-configuration instead."; exit 1 ;;
+            *) echo "::error::Choose check-configuration or migrate."; exit 1 ;;
+          esac
+          printf 'name=%s\n' "$TIER" >> "$GITHUB_OUTPUT"
+
+  configuration:
+    name: Check required settings (names only)
+    needs: tier
+    permissions: {}
+    runs-on: ubuntu-latest
+    environment: ${{ needs.tier.outputs.name }}
+    steps:
+      - name: Report missing settings without exposing values
+        shell: bash
+        env:
+          TIER: ${{ needs.tier.outputs.name }}
+          HAS_PROJECT_ID: ${{ secrets.PROJECT_ID != '' }}
+          HAS_GCP_DEV_PROJECT_ID: ${{ needs.tier.outputs.name == 'dev' && secrets.GCP_DEV_PROJECT_ID != '' }}
+          HAS_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.WORKLOAD_IDENTITY_PROVIDER != '' }}
+          HAS_SERVICE_ACCOUNT: ${{ secrets.SERVICE_ACCOUNT != '' }}
+          HAS_CLOUD_SQL_INSTANCES: ${{ secrets.CLOUD_SQL_INSTANCES != '' }}
+          HAS_ENV_FILE: ${{ secrets.ENV_FILE != '' }}
+        run: |
+          missing=()
+          required=(PROJECT_ID WORKLOAD_IDENTITY_PROVIDER SERVICE_ACCOUNT CLOUD_SQL_INSTANCES ENV_FILE)
+          if [[ "$TIER" == dev ]]; then required+=(GCP_DEV_PROJECT_ID); fi
+          for name in "${required[@]}"; do
+            if [[ "$(printenv "HAS_$name")" != true ]]; then missing+=("$name"); fi
+          done
+          if (( ${#missing[@]} )); then
+            echo "::error::Missing or empty GitHub settings for $TIER: ${missing[*]}"
+            echo "Missing or empty GitHub settings for $TIER: ${missing[*]}" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "All required settings for $TIER are present. Values and cloud access were not verified." >> "$GITHUB_STEP_SUMMARY"
+
+  Migrate:
+    needs: [tier, configuration]
+    if: inputs.operation == 'migrate' && needs.tier.outputs.name == 'dev'
+    concurrency:
+      group: ctb-database-migration
+      cancel-in-progress: false
+    permissions:
+      contents: "read"
+      id-token: "write"
+    runs-on: ubuntu-latest
+    environment: ${{ needs.tier.outputs.name }}
+    env:
+      INSTANCE: ${{ secrets.CLOUD_SQL_INSTANCES }}
+      APP_PROJECT: ${{ secrets.PROJECT_ID }}
+
+    steps:
+      - uses: "actions/checkout@v4"
+        with:
+          persist-credentials: false
+
+      - id: target
+        name: Require the confirmed dev app and SQL project
+        shell: bash
+        env:
+          DEV_PROJECT: ${{ secrets.GCP_DEV_PROJECT_ID }}
+        run: |
+          : "${APP_PROJECT:?Missing PROJECT_ID}"
+          if [[ ! "$INSTANCE" =~ ^[a-z0-9.-]+:[a-z0-9-]+:[a-z0-9-]+$ ]]; then
+            echo "::error::Expected one Cloud SQL connection name."
+            exit 1
+          fi
+          if [[ "$APP_PROJECT" != "${DEV_PROJECT:?Missing GCP_DEV_PROJECT_ID}" || "${INSTANCE%%:*}" != "$DEV_PROJECT" ]]; then
+            echo "::error::Online migration is restricted to the confirmed dev app and SQL project."
+            exit 1
+          fi
+
+      - name: Check out the reviewed CTB Django 5.2 release
+        uses: actions/checkout@v4
+        with:
+          ref: c5470653fb356f668941fac7af106f3f9a574e64 # NCIATWP-11038, PR 15 merged into dev
+          path: dev-release
+          persist-credentials: false
+
+      - id: build
+        name: Build migration image from the release commit
+        shell: bash
+        run: |
+          sha=$(git -C dev-release rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          git -C dev-release archive --format=tar "$sha" | docker build -t ctb-migrate -
+
+      - id: "auth"
+        name: "Authenticate to Google Cloud"
+        uses: "google-github-actions/auth@v2"
+        with:
+          project_id: ${{ secrets.PROJECT_ID }}
+          workload_identity_provider: ${{ secrets.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.SERVICE_ACCOUNT }}
+
+      - name: "Set up Google Cloud SDK"
+        uses: "google-github-actions/setup-gcloud@v2"
+
+      - name: Generate .env file
+        env:
+          CTB_CONFIG: ${{ secrets.ENV_FILE }}
+        run: |
+          : "${CTB_CONFIG:?Missing ENV_FILE}"
+          umask 077
+          printf '%s\n' "$CTB_CONFIG" > "$RUNNER_TEMP/ctb-migrate.env"
+
+      - name: Start Cloud SQL Auth Proxy
+        run: |
+          curl -sSfL -o cloud-sql-proxy "https://storage.googleapis.com/cloud-sql-connectors/cloud-sql-proxy/${CLOUD_SQL_PROXY_VERSION}/cloud-sql-proxy.linux.amd64"
+          chmod +x cloud-sql-proxy
+          sudo mkdir -p /cloudsql && sudo chown "$(id -u):$(id -g)" /cloudsql
+          ./cloud-sql-proxy --unix-socket /cloudsql "$INSTANCE" > proxy.log 2>&1 &
+          for i in $(seq 1 30); do
+            [ -S "/cloudsql/$INSTANCE" ] && exit 0
+            sleep 1
+          done
+          cat proxy.log
+          exit 1
+
+      - id: verify
+        name: Verify the connected MySQL instance socket and schema
+        run: |
+          docker run --rm --network none --hostname ctb-migrate --add-host ctb-migrate:127.0.0.1 \
+            -v /cloudsql:/cloudsql:ro \
+            -v "$RUNNER_TEMP/ctb-migrate.env:/app/.env:ro" \
+            -e INSTANCE ctb-migrate python3 -c '
+          import os
+          import re
+          import warnings
+          from pathlib import Path
+          from django.db import connection
+          from dotenv import parse_dotenv
+
+          try:
+              with warnings.catch_warnings():
+                  warnings.simplefilter("error", SyntaxWarning)
+                  database = parse_dotenv(Path("/app/.env").read_text()).get("DATABASE_NAME", "")
+          except SyntaxWarning:
+              raise SystemExit("Malformed entry in ENV_FILE; refusing to migrate") from None
+          if not re.fullmatch(r"[A-Za-z0-9_-]+", database):
+              raise SystemExit("Missing or invalid DATABASE_NAME in ENV_FILE; refusing to migrate")
+          print(f"::add-mask::{database}", flush=True)
+
+          db = connection.settings_dict
+          if (connection.vendor != "mysql" or db["HOST"] != "/cloudsql/" + os.environ["INSTANCE"]
+                  or db["NAME"] != database):
+              raise SystemExit("CTB settings do not match the backup instance and ENV_FILE database")
+          with connection.cursor() as cursor:
+              cursor.execute("SELECT DATABASE()")
+              if cursor.fetchone()[0] != database:
+                  raise SystemExit("Connected to an unexpected database")'
+
+      - id: backup
+        name: Create and verify a successful on-demand backup for this attempt
+        run: bash .github/scripts/migration-backup.sh
+
+      - id: migrate
+        name: Run migrations
+        run: |
+          set -o pipefail
+          docker run --rm --network none --hostname ctb-migrate --add-host ctb-migrate:127.0.0.1 \
+            -v /cloudsql:/cloudsql:ro \
+            -v "$RUNNER_TEMP/ctb-migrate.env:/app/.env:ro" \
+            ctb-migrate \
+            sh -ec 'python3 manage.py migrate --noinput --settings=ctb.settings
+                    python3 manage.py migrate --check --settings=ctb.settings
+                    python3 manage.py showmigrations --settings=ctb.settings' \
+            2>&1 | tee migrate.log
+
+      - name: Cloud SQL Auth Proxy logs
+        if: always()
+        run: cat proxy.log || true
+
+      - name: Summary
+        if: always()
+        env:
+          BACKUP_ID: ${{ steps.backup.outputs.id }}
+          BACKUP_DESCRIPTION: ${{ steps.backup.outputs.description }}
+          BACKUP_OUTCOME: ${{ steps.backup.outcome }}
+          MIGRATE_OUTCOME: ${{ steps.migrate.outcome }}
+          RELEASE_SHA: ${{ steps.build.outputs.sha }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+        run: |
+          {
+            echo "## Django migrations"
+            echo "| | |"
+            echo "|---|---|"
+            echo '| Environment | `dev` |'
+            echo "| Branch | \`${GITHUB_REF_NAME}\` |"
+            echo "| Workflow commit | \`${GITHUB_SHA::7}\` |"
+            echo "| Migration source commit | \`${RELEASE_SHA:-not built}\` |"
+            echo "| Triggered by | @${GITHUB_ACTOR} |"
+            echo "| Cloud SQL Proxy | \`${CLOUD_SQL_PROXY_VERSION}\` |"
+            echo "| Connected target verified | ${VERIFY_OUTCOME:-not run} |"
+            echo "| Backup | ${BACKUP_OUTCOME:-not run} |"
+            echo "| Backup ID | \`${BACKUP_ID:-n/a}\` |"
+            echo "| Backup description | ${BACKUP_DESCRIPTION:-n/a} |"
+            echo "| Migration result | ${MIGRATE_OUTCOME:-not run} |"
+            echo "| Finished | $(date '+%Y-%m-%d %H:%M:%S %Z') |"
+            if [ -f migrate.log ]; then
+              echo
+              echo "<details><summary>Migration output</summary>"
+              echo
+              echo '```'
+              cat migrate.log
+              echo '```'
+              echo "</details>"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
