@@ -3,58 +3,79 @@ Chernobyl Tissue Bank
 
 ### Run Django Migrations (NCIATWP-11038)
 
-Once the workflow is on `main`, open **Actions > Run Django Migrations > Run
-workflow**. The tier names match CTB's deployment workflows: [Build and Deploy](.github/workflows/deploy.yml)
-uses `dev` and `qa`; [Build and Deploy (CBIIT)](.github/workflows/deploy.yaml)
-defines `stage` and `prod`. Only `dev` can run a database migration. Dev stays
-online; no Cloud Run job, downtime, or GitHub Actions variables are needed.
+Run **Actions > Run Django Migrations > Run workflow** in the repository that
+deploys the tier. Use its protected **default branch** for the workflow, not an
+application release branch. The migration image is built from a separate commit
+in that same repository:
 
-| Prompt | What to select |
-| --- | --- |
-| Use workflow from | `main` |
-| Target GitHub environment | `dev` (default), `qa`, `stage`, or `prod` |
-| Check settings for the selected tier, or migrate dev only | `check-configuration` for any configured tier; `migrate` to back up and migrate **dev only** |
+| Repository / environment | Approved migration source | Independent project guards (repository secrets) |
+| --- | --- | --- |
+| `CBIIT/nci-webtools-dceg-ctb` / `dev` | `c5470653fb356f668941fac7af106f3f9a574e64` | `GCP_DEV_PROJECT_ID` for both app and SQL |
+| `CBIIT/nci-webtools-dceg-ctb` / `qa` | `b983b281f5aa67ccbe6fea41eeddbd5f4b469055` | `GCP_QA_APP_PROJECT_ID`, `GCP_QA_SQL_PROJECT_ID` |
+| `CBIIT/nci-webtools-dceg-ctb-cbiit-managed` / `stage` | Stage environment variable `MIGRATION_STAGE_RELEASE_SHA` | `GCP_STAGE_APP_PROJECT_ID`, `GCP_STAGE_SQL_PROJECT_ID` |
+| `CBIIT/nci-webtools-dceg-ctb-cbiit-managed` / `prod` | Prod environment variable `MIGRATION_PROD_RELEASE_SHA` | `GCP_PROD_APP_PROJECT_ID`, `GCP_PROD_SQL_PROJECT_ID` |
 
-1. Run `check-configuration` for the target tier. The workflow first reads the
-   repository's GitHub environment list, before starting any environment-bound
-   job. If the selected environment is missing, it stops and directs you to
-   **Settings > Environments**. If GitHub cannot return the list, it reports a
-   lookup failure instead. For an existing environment, the summary lists any
-   missing or empty secret names. This check does not contact Google Cloud or
-   the database, or create a backup.
-2. For `dev`, when ready, choose `migrate` and click **Run workflow**. The workflow builds
-   the migration image from the reviewed Django 5.2 release in
-   [PR #15](https://github.com/CBIIT/nci-webtools-dceg-ctb/pull/15). Before
-   backup, it checks that both projects match `GCP_DEV_PROJECT_ID` and that Django
-   uses the expected MySQL socket. The schema comes from `DATABASE_NAME` in the
-   dev `ENV_FILE` secret; there is no prompt or default. The workflow stops if
-   the name is missing, empty, invalid, or differs from Django's configured
-   database or the live connection's `SELECT DATABASE()`.
-3. The workflow requires one `SUCCESSFUL` Cloud SQL backup ID for this run
-   attempt before it runs `migrate --noinput`, `migrate --check`, and
-   `showmigrations`. Check the Actions summary for the release commit, backup ID,
-   and migration result.
+**Maintainer setup.** Install the same migration workflow and backup script on
+each repository's protected default branch. Require environment reviewers and
+allow that branch in the tier's deployment rules alongside its existing approved
+deployment refs; do not open the environment to arbitrary refs. Reuse its five
+deployment secrets: `PROJECT_ID`, `WORKLOAD_IDENTITY_PROVIDER`,
+`SERVICE_ACCOUNT`, `CLOUD_SQL_INSTANCES` (one `project:region:instance`), and
+`ENV_FILE`. Keep these five secrets scoped to the tier; do not supply shared
+repository or organization fallbacks. Set the separate project guards from
+independently approved cloud inventory, **not** from the targets being checked.
+If app and SQL are in the
+same project, approve that ID for both roles. Do not shadow the repository
+guards with environment secrets. The runner identity needs federation, Cloud
+SQL connection access and backup create/list access in the SQL-owning project;
+the database account needs the migration privileges.
 
-| Required secrets | Purpose |
-| --- | --- |
-| `PROJECT_ID`, `WORKLOAD_IDENTITY_PROVIDER`, `SERVICE_ACCOUNT` | Selected tier's app project and credentials for the GitHub runner |
-| `CLOUD_SQL_INSTANCES`, `ENV_FILE` | One approved `project:region:instance` and the matching CTB runtime configuration |
-| `GCP_DEV_PROJECT_ID` (dev only) | Independent repository secret identifying the allowed dev app and SQL project |
+The managed release variables have **no default**. The release owner must set
+each on its own GitHub environment (not at organization or repository scope)
+to the full, lowercase, 40-hex commit SHA of the approved application release
+actually deployed there. Confirm it against that tier's successful deployment
+record. Do not use a branch, tag, workflow commit, or the other tier's release
+as a substitute. When the deployed release changes, review and update the
+corresponding pin or variable before migrating.
 
-Before the workflow is registered, list secret names without reading values:
+1. Select the target environment and run `check-configuration` (default).
+   The shared form lists all four tiers; in the managed repo select `stage` or
+   `prod`, not the `dev` default. Only the repository/tier pairs above are
+   allowed. The workflow reads the GitHub environment list **before** binding
+   a job to the environment.
+   The environment-bound check reports missing settings by name and checks the
+   release SHA format. Compare the SHA in its summary to the deployment record.
+   This check does not authenticate to Google Cloud, verify what is deployed,
+   connect to the database, or create a backup.
+2. **Dev only** may stay online. For **QA, stage, or prod**, obtain an approved
+   maintenance window and a responsible operator/DBA. Before dispatch, block
+   new writes and deployments, stop web, scheduled/cron, worker and external or
+   direct database writers, and verify in-flight transactions have drained.
+   Keep them stopped through approvals, any queue wait, backup, migration and
+   verification. No maintenance controller is provisioned: the workflow
+   neither stops writers nor proves they are idle. Its concurrency lock only
+   serializes migration jobs in this repository. If the window or writer
+   hold cannot be maintained, do not proceed.
+3. Explicitly select `migrate`. For QA/stage/prod, check the window/writer
+   confirmation for **this dispatch**; approvers must reconfirm the hold and
+   release before authorizing the write job. The workflow verifies the app and
+   SQL projects independently, builds only the selected Git commit, then checks
+   the MySQL socket and schema. The schema comes only from `DATABASE_NAME` in
+   the selected tier's `ENV_FILE`, using the release's pinned `django-dotenv==1.4.2`
+   parser; it must match both Django settings and the live `SELECT DATABASE()`.
+   There is no operator-entered schema or project.
+4. The workflow must create and find exactly one `SUCCESSFUL` on-demand backup
+   on the target instance for this run and attempt before `migrate --noinput`.
+   Confirm the built SHA, backup ID, `migrate --check`, and `showmigrations`
+   results in the summary before releasing the writer hold.
 
-```bash
-gh secret list --repo CBIIT/nci-webtools-dceg-ctb --env dev --json name --jq '.[].name'
-gh secret list --repo CBIIT/nci-webtools-dceg-ctb --json name --jq '.[] | select(.name == "GCP_DEV_PROJECT_ID") | .name'
-```
+**On failure, do not automatically retry, restore, or resume writers.** Inspect
+the summary, backup ID and actual database state with the DBA first. MySQL may
+retain partial schema changes. Restoring in place rewinds **every schema on
+the instance** and loses writes after the backup's recovery point. A higher-tier
+retry requires a new dispatch and a fresh window/writer confirmation, not
+**Re-run jobs**.
 
-Restrict allowed refs and configure reviewers on the `dev` environment. The
-dispatcher needs permission to create and list backups in the SQL-owning project.
-The workflow and migration release are checked out separately; update the release
-pin before using this workflow for a different upgrade.
-
-**If a step fails, do not automatically retry or restore.** Inspect the run
-summary, backup ID, and database first. Concurrent writes can conflict with the
-migration, and MySQL can retain partially applied schema changes. An in-place
-restore rewinds **every schema on the instance**, losing writes made after the
-backup's recovery point.
+For offline regression tests, run `python -m unittest discover -s .github/tests -v`
+with Python 3.12, `PyYAML` and `django-dotenv` from `requirements.txt`. The tests
+use local fixtures, not GitHub, cloud credentials, Docker, or a database.
