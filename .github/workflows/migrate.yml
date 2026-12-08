@@ -101,9 +101,18 @@ jobs:
             printf 'release_pin=%s\nrelease_variable=%s\n' "$release_pin" "$release_variable"
           } >> "$GITHUB_OUTPUT"
 
+  project_guards:
+    needs: tier
+    permissions: {}
+    uses: ./.github/workflows/migration-project-guards.yml
+    # Mask the approved IDs at the call boundary; the QA source is Actions variables, not secrets.
+    secrets:
+      app_project: ${{ case(needs.tier.outputs.name == 'qa', vars.GCP_QA_APP_PROJECT_ID, secrets[needs.tier.outputs.app_guard]) }}
+      sql_project: ${{ case(needs.tier.outputs.name == 'qa', vars.GCP_QA_SQL_PROJECT_ID, secrets[needs.tier.outputs.sql_guard]) }}
+
   configuration:
     name: Check required settings and migration release
-    needs: tier
+    needs: [tier, project_guards]
     permissions: {}
     runs-on: ubuntu-latest
     environment: ${{ needs.tier.outputs.name }}
@@ -122,8 +131,8 @@ jobs:
           HAS_ENV_FILE: ${{ secrets.ENV_FILE != '' }}
           APP_GUARD: ${{ needs.tier.outputs.app_guard }}
           SQL_GUARD: ${{ needs.tier.outputs.sql_guard }}
-          HAS_APP_GUARD: ${{ secrets[needs.tier.outputs.app_guard] != '' }}
-          HAS_SQL_GUARD: ${{ secrets[needs.tier.outputs.sql_guard] != '' }}
+          HAS_APP_GUARD: ${{ needs.project_guards.outputs.app_digest != '' }}
+          HAS_SQL_GUARD: ${{ needs.project_guards.outputs.sql_digest != '' }}
           RELEASE_PIN: ${{ needs.tier.outputs.release_pin }}
           RELEASE_VARIABLE: ${{ needs.tier.outputs.release_variable }}
           CONFIGURED_SHA: ${{ vars[needs.tier.outputs.release_variable] }}
@@ -153,7 +162,7 @@ jobs:
           echo "Required settings for $TIER are present. Confirm migration commit \`$sha\` against the deployment record. Cloud access, the deployed version, and database targets were not verified." >> "$GITHUB_STEP_SUMMARY"
 
   Migrate:
-    needs: [tier, configuration]
+    needs: [tier, project_guards, configuration]
     if: inputs.operation == 'migrate'
     concurrency:
       group: ctb-database-migration
@@ -178,8 +187,8 @@ jobs:
         name: Require the approved tier targets and release before cloud access
         shell: bash
         env:
-          ALLOWED_APP_PROJECT: ${{ secrets[needs.tier.outputs.app_guard] }}
-          ALLOWED_SQL_PROJECT: ${{ secrets[needs.tier.outputs.sql_guard] }}
+          ALLOWED_APP_DIGEST: ${{ needs.project_guards.outputs.app_digest }}
+          ALLOWED_SQL_DIGEST: ${{ needs.project_guards.outputs.sql_digest }}
         run: |
           if [[ "$TIER" != dev && "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
             echo "::error::Start a new dispatch for $TIER and reconfirm the maintenance window; do not reuse an earlier confirmation."
@@ -193,11 +202,13 @@ jobs:
             echo "::error::Expected one Cloud SQL connection name."
             exit 1
           fi
-          if [[ -z "$ALLOWED_APP_PROJECT" || "$APP_PROJECT" != "$ALLOWED_APP_PROJECT" ]]; then
+          app_digest=$(printf '%s' "$APP_PROJECT" | shasum -a 256)
+          sql_digest=$(printf '%s' "${INSTANCE%%:*}" | shasum -a 256)
+          if [[ -z "$APP_PROJECT" || "${app_digest%% *}" != "$ALLOWED_APP_DIGEST" ]]; then
             echo "::error::PROJECT_ID does not match the independently approved app project for $TIER."
             exit 1
           fi
-          if [[ "${INSTANCE%%:*}" != "$ALLOWED_SQL_PROJECT" ]]; then
+          if [[ "${sql_digest%% *}" != "$ALLOWED_SQL_DIGEST" ]]; then
             echo "::error::CLOUD_SQL_INSTANCES does not match the independently approved SQL project for $TIER."
             exit 1
           fi

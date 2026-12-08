@@ -1,5 +1,6 @@
 """Offline tests for the actual dispatch steps; no GitHub, Google Cloud, or MySQL access."""
 
+import hashlib
 import os
 import shlex
 import subprocess
@@ -15,6 +16,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = yaml.load((ROOT / ".github/workflows/migrate.yml").read_text(), Loader=yaml.BaseLoader)
 JOBS = WORKFLOW["jobs"]
+GUARDS = yaml.load((ROOT / ".github/workflows/migration-project-guards.yml").read_text(), Loader=yaml.BaseLoader)
 UPSTREAM = "CBIIT/nci-webtools-dceg-ctb"
 MANAGED = UPSTREAM + "-cbiit-managed"
 FIXTURE_SHA = "1" * 40
@@ -109,16 +111,48 @@ class MigrationWorkflowTests(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 self.assertEqual(self.settings(route, CONFIGURED_SHA=invalid, error="MIGRATION_PROD_RELEASE_SHA"), {})
 
+    def test_qa_uses_repository_variables_without_secret_fallback(self):
+        guard_job = JOBS["project_guards"]
+        self.assertNotIn("environment", guard_job)
+        self.assertNotIn("environment", GUARDS["jobs"]["guards"])
+        self.assertEqual(guard_job["uses"], "./.github/workflows/migration-project-guards.yml")
+        route = self.route(UPSTREAM, "qa", "check-configuration")
+        for role in ("app", "sql"):
+            name = route[f"{role}_guard"]
+            selection = f"case(needs.tier.outputs.name == 'qa', vars.{name}, secrets[needs.tier.outputs.{role}_guard])"
+            self.assertEqual(guard_job["secrets"][f"{role}_project"], "${{ " + selection + " }}")
+            output = f"needs.project_guards.outputs.{role}_digest"
+            self.assertEqual(step("configuration", "settings")["env"][f"HAS_{role.upper()}_GUARD"],
+                             "${{ " + output + " != '' }}")
+            self.assertEqual(step("Migrate", "target")["env"][f"ALLOWED_{role.upper()}_DIGEST"], "${{ " + output + " }}")
+
+    def project_digests(self, app, sql):
+        return self.shell(GUARDS["jobs"]["guards"]["steps"][0]["run"], APP_PROJECT=app, SQL_PROJECT=sql)
+
+    def test_only_nonempty_approved_ids_produce_fingerprints(self):
+        route = self.route(UPSTREAM, "qa", "check-configuration")
+        for app, sql in (("", "sql-owner"), ("app-owner", ""), ("", ""), ("same-owner", "same-owner")):
+            with self.subTest(app=app, sql=sql):
+                result = self.project_digests(app, sql)
+                self.assertEqual(result, {f"{role}_digest": hashlib.sha256(value.encode()).hexdigest()
+                                          for role, value in (("app", app), ("sql", sql)) if value})
+                settings = {f"HAS_{role.upper()}_GUARD": str(f"{role}_digest" in result).lower()
+                            for role in ("app", "sql")}
+                missing = [route[f"{role}_guard"] for role in ("app", "sql") if f"{role}_digest" not in result]
+                self.settings(route, error=" ".join(missing) if missing else None, **settings)
+
     def test_target_rejects_misdirection_and_stale_confirmations(self):
+        guards = self.project_digests("approved-app", "approved-sql")
         env = dict(TIER="qa", APP_PROJECT="approved-app", INSTANCE=INSTANCE, RELEASE_SHA=FIXTURE_SHA,
-                   ALLOWED_APP_PROJECT="approved-app", ALLOWED_SQL_PROJECT="approved-sql", GITHUB_RUN_ATTEMPT="1")
+                   ALLOWED_APP_DIGEST=guards["app_digest"], ALLOWED_SQL_DIGEST=guards["sql_digest"], GITHUB_RUN_ATTEMPT="1")
         run = step("Migrate", "target")["run"]
         self.shell(run, **env)
         for changes, error in (
             ({"APP_PROJECT": "approved-sql"}, "approved app project"),
             ({"INSTANCE": "approved-app:region:instance"}, "approved SQL project"),
-            ({"APP_PROJECT": "", "ALLOWED_APP_PROJECT": ""}, "approved app project"),
-            ({"ALLOWED_SQL_PROJECT": ""}, "approved SQL project"),
+            ({"APP_PROJECT": "Approved-app"}, "approved app project"),
+            ({"APP_PROJECT": "", "ALLOWED_APP_DIGEST": ""}, "approved app project"),
+            ({"ALLOWED_SQL_DIGEST": ""}, "approved SQL project"),
             ({"INSTANCE": INSTANCE + "," + INSTANCE}, "one Cloud SQL connection name"),
             ({"RELEASE_SHA": ""}, "immutable release SHA"),
             ({"GITHUB_RUN_ATTEMPT": "2"}, "new dispatch"),
@@ -214,15 +248,13 @@ esac""")
         self.assertEqual(inputs["operation"]["default"], "check-configuration")
         self.assertEqual(inputs["writers_quiesced"]["default"], "false")
         self.assertNotIn("environment", JOBS["tier"])
-        self.assertEqual(JOBS["configuration"]["needs"], "tier")
+        self.assertEqual(JOBS["project_guards"]["needs"], "tier")
+        self.assertEqual(JOBS["configuration"]["needs"], ["tier", "project_guards"])
         job = JOBS["Migrate"]
-        self.assertEqual(job["needs"], ["tier", "configuration"])
+        self.assertEqual(job["needs"], ["tier", "project_guards", "configuration"])
         self.assertEqual(job["if"], "inputs.operation == 'migrate'")
         for bound in (job, JOBS["configuration"]):
             self.assertEqual(bound["environment"], "${{ needs.tier.outputs.name }}")
-        for role in ("app", "sql"):
-            self.assertEqual(step("Migrate", "target")["env"][f"ALLOWED_{role.upper()}_PROJECT"],
-                             "${{ secrets[needs.tier.outputs." + role + "_guard] }}")
         checkout = next(s for s in job["steps"] if s.get("with", {}).get("path") == "migration-release")
         self.assertEqual(checkout["with"]["ref"], "${{ env.RELEASE_SHA }}")
         self.assertEqual(job["env"]["RELEASE_SHA"], "${{ needs.configuration.outputs.release_sha }}")

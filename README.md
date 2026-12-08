@@ -8,15 +8,16 @@ deploys the tier. Use its protected **default branch** for the workflow, not an
 application release branch. The migration image is built from a separate commit
 in that same repository:
 
-| Repository / environment | Approved migration source | Independent project guards (repository secrets) |
+| Repository / environment | Approved migration source | Independent project guards |
 | --- | --- | --- |
-| `CBIIT/nci-webtools-dceg-ctb` / `dev` | `c5470653fb356f668941fac7af106f3f9a574e64` | `GCP_DEV_PROJECT_ID` for both app and SQL |
-| `CBIIT/nci-webtools-dceg-ctb` / `qa` | `b983b281f5aa67ccbe6fea41eeddbd5f4b469055` | `GCP_QA_APP_PROJECT_ID`, `GCP_QA_SQL_PROJECT_ID` |
-| `CBIIT/nci-webtools-dceg-ctb-cbiit-managed` / `stage` | Stage environment variable `MIGRATION_STAGE_RELEASE_SHA` | `GCP_STAGE_APP_PROJECT_ID`, `GCP_STAGE_SQL_PROJECT_ID` |
-| `CBIIT/nci-webtools-dceg-ctb-cbiit-managed` / `prod` | Prod environment variable `MIGRATION_PROD_RELEASE_SHA` | `GCP_PROD_APP_PROJECT_ID`, `GCP_PROD_SQL_PROJECT_ID` |
+| `CBIIT/nci-webtools-dceg-ctb` / `dev` | `c5470653fb356f668941fac7af106f3f9a574e64` | Repository secret `GCP_DEV_PROJECT_ID` for both app and SQL |
+| `CBIIT/nci-webtools-dceg-ctb` / `qa` | `b983b281f5aa67ccbe6fea41eeddbd5f4b469055` | Repository Actions variables `GCP_QA_APP_PROJECT_ID` and `GCP_QA_SQL_PROJECT_ID` |
+| `CBIIT/nci-webtools-dceg-ctb-cbiit-managed` / `stage` | Stage environment variable `MIGRATION_STAGE_RELEASE_SHA` | Repository secrets `GCP_STAGE_APP_PROJECT_ID`, `GCP_STAGE_SQL_PROJECT_ID` |
+| `CBIIT/nci-webtools-dceg-ctb-cbiit-managed` / `prod` | Prod environment variable `MIGRATION_PROD_RELEASE_SHA` | Repository secrets `GCP_PROD_APP_PROJECT_ID`, `GCP_PROD_SQL_PROJECT_ID` |
 
-**Maintainer setup.** Install the same migration workflow and backup script on
-each repository's protected default branch. Require environment reviewers and
+**Maintainer setup.** Install `migrate.yml` and `migration-project-guards.yml`
+under `.github/workflows/`, and the backup script under `.github/scripts/`,
+on each repository's protected default branch. Require environment reviewers and
 allow that branch in the tier's deployment rules alongside its existing approved
 deployment refs; do not open the environment to arbitrary refs. Reuse its five
 deployment secrets: `PROJECT_ID`, `WORKLOAD_IDENTITY_PROVIDER`,
@@ -24,9 +25,16 @@ deployment secrets: `PROJECT_ID`, `WORKLOAD_IDENTITY_PROVIDER`,
 `ENV_FILE`. Keep these five secrets scoped to the tier; do not supply shared
 repository or organization fallbacks. Set the separate project guards from
 independently approved cloud inventory, **not** from the targets being checked.
-If app and SQL are in the
-same project, approve that ID for both roles. Do not shadow the repository
-guards with environment secrets. The runner identity needs federation, Cloud
+If app and SQL are in the same project, approve that ID for both roles.
+For QA, use **Settings > Secrets and variables > Actions > Variables >
+Repository variables**. Enter the bare App Engine project ID for
+`GCP_QA_APP_PROJECT_ID` and the bare Cloud SQL owner project ID for
+`GCP_QA_SQL_PROJECT_ID`. No copies are needed on the `qa` environment.
+Same-named secrets are ignored. Set both at repository scope; do not supply
+organization defaults. The read-only helper receives masked inputs and returns
+only SHA-256 fingerprints for exact comparisons. It does not create secrets.
+Actions variables are not secret storage; never put credentials in them.
+The runner identity needs federation, Cloud
 SQL connection access and backup create/list access in the SQL-owning project;
 the database account needs the migration privileges.
 
