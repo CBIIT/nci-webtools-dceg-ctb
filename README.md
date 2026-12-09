@@ -3,58 +3,85 @@ Chernobyl Tissue Bank
 
 ### Run Django Migrations (NCIATWP-11038)
 
-Once the workflow is on `main`, open **Actions > Run Django Migrations > Run
-workflow**. The tier names match CTB's deployment workflows: [Build and Deploy](.github/workflows/deploy.yml)
-uses `dev` and `qa`; [Build and Deploy (CBIIT)](.github/workflows/deploy.yaml)
-defines `stage` and `prod`. Only `dev` can run a database migration. Dev stays
-online; no Cloud Run job, downtime, or GitHub Actions variables are needed.
+Run **Actions > Run Django Migrations > Run workflow** in the repository that
+deploys the tier. Select one existing GitHub environment and the same ref used
+to deploy the application. The workflow builds the exact dispatch commit, not
+the current tip of a branch. No release-SHA variable is needed.
 
-| Prompt | What to select |
-| --- | --- |
-| Use workflow from | `main` |
-| Target GitHub environment | `dev` (default), `qa`, `stage`, or `prod` |
-| Check settings for the selected tier, or migrate dev only | `check-configuration` for any configured tier; `migrate` to back up and migrate **dev only** |
+| Where | Tier | Ref for a migration write |
+| --- | --- | --- |
+| Upstream | `dev`, `qa` | Protected deployed branch named for the tier or ending in `_dev` / `_qa` for that tier |
+| Managed deployment fork | `stage`, `prod` | The same protected release tag used to deploy that tier |
 
-1. Run `check-configuration` for the target tier. The workflow first reads the
-   repository's GitHub environment list, before starting any environment-bound
-   job. If the selected environment is missing, it stops and directs you to
-   **Settings > Environments**. If GitHub cannot return the list, it reports a
-   lookup failure instead. For an existing environment, the summary lists any
-   missing or empty secret names. This check does not contact Google Cloud or
-   the database, or create a backup.
-2. For `dev`, when ready, choose `migrate` and click **Run workflow**. The workflow builds
-   the migration image from the reviewed Django 5.2 release in
-   [PR #15](https://github.com/CBIIT/nci-webtools-dceg-ctb/pull/15). Before
-   backup, it checks that both projects match `GCP_DEV_PROJECT_ID` and that Django
-   uses the expected MySQL socket. The schema comes from `DATABASE_NAME` in the
-   dev `ENV_FILE` secret; there is no prompt or default. The workflow stops if
-   the name is missing, empty, invalid, or differs from Django's configured
-   database or the live connection's `SELECT DATABASE()`.
-3. The workflow requires one `SUCCESSFUL` Cloud SQL backup ID for this run
-   attempt before it runs `migrate --noinput`, `migrate --check`, and
-   `showmigrations`. Check the Actions summary for the release commit, backup ID,
-   and migration result.
+**First QA migration only:** The [recorded QA deployment](https://github.com/CBIIT/nci-webtools-dceg-ctb/actions/runs/47389577374)
+predates the migration workflow. After merge, select `main`, `qa`, and
+`check-configuration`. For this release only, the workflow uses the app commit
+from that successful GitHub deployment and the backup helper from `main`.
+At dispatch, the exception requires that run to still be the latest upstream
+app workflow run (including dev runs) and successful. It never substitutes the
+`main` application code. If this check fails, deploy a release containing the
+workflow and helper and dispatch from its protected ref. Do not retag an
+already deployed release.
 
-| Required secrets | Purpose |
-| --- | --- |
-| `PROJECT_ID`, `WORKLOAD_IDENTITY_PROVIDER`, `SERVICE_ACCOUNT` | Selected tier's app project and credentials for the GitHub runner |
-| `CLOUD_SQL_INSTANCES`, `ENV_FILE` | One approved `project:region:instance` and the matching CTB runtime configuration |
-| `GCP_DEV_PROJECT_ID` (dev only) | Independent repository secret identifying the allowed dev app and SQL project |
+**Required settings.** QA reuses the same five environment secrets as deployment:
+`PROJECT_ID`, `CLOUD_SQL_INSTANCES` (one `project:region:instance`), `ENV_FILE`,
+`SERVICE_ACCOUNT`, and `WORKLOAD_IDENTITY_PROVIDER`. QA's write access is
+isolated to QA; the workflow no longer reads its two repository project
+variables or same-named secrets. There is nothing to create, move, or delete.
+Other tiers reuse the same five environment secret names but retain their
+independent repository approvals: `GCP_DEV_PROJECT_ID` for both dev projects,
+`GCP_STAGE_APP_PROJECT_ID` and `GCP_STAGE_SQL_PROJECT_ID` for stage, and
+`GCP_PROD_APP_PROJECT_ID` and `GCP_PROD_SQL_PROJECT_ID` for prod. Do not
+derive these approvals from the targets under test. Keep deployment credentials
+scoped to each environment, with no repository or organization fallbacks.
+The runner needs federation, SQL connection and backup create/list access;
+the database account needs migration privileges.
 
-Before the workflow is registered, list secret names without reading values:
+**Ref protection.** Install `.github/workflows/migrate.yml` on the default
+branch and include it and `.github/scripts/migration-backup.sh` on deployment
+refs used for dispatch. The fork flag selects eligible tiers; cloud federation
+must trust the **actual deployment repository and environment**, not just any
+fork with an environment of that name. Repository owners must protect write
+refs (including `main` for the first QA write), restrict who can update them,
+and configure environment reviewers and allowed refs alongside existing app
+deployment rules. A settings check can run on an unprotected ref; a migration
+cannot. The workflow does not change repository protections.
 
-```bash
-gh secret list --repo CBIIT/nci-webtools-dceg-ctb --env dev --json name --jq '.[].name'
-gh secret list --repo CBIIT/nci-webtools-dceg-ctb --json name --jq '.[] | select(.name == "GCP_DEV_PROJECT_ID") | .name'
-```
+1. Select the target tier and run `check-configuration` (default). The
+   workflow verifies the environment exists before binding a job to it.
+   The summary reports missing settings by name or shows the selected app
+   commit. Compare it with the successful deployment before writing. The check
+   does not verify cloud IAM, contact MySQL, or create a backup.
+2. **Dev only** may stay online. For **QA, stage, or prod**, obtain an approved
+   maintenance window and a responsible operator/DBA. Before dispatch, block
+   new writes and deployments, stop web, scheduled/cron, worker and external or
+   direct database writers, and verify in-flight transactions have drained.
+   Keep them stopped through approvals, any queue wait, backup, migration and
+   verification. No maintenance controller is provisioned: the workflow
+   neither stops writers nor proves they are idle. Its concurrency lock only
+   serializes migration jobs in this repository. If the window or writer
+   hold cannot be maintained, do not proceed.
+3. Explicitly select `migrate`. For QA/stage/prod, confirm the deployed
+   release, window, and writer hold for **this dispatch**. For the QA upgrade,
+   verify `axes.0009_add_session_hash` is pending; if it is already recorded as
+   applied but `session_hash` is absent, stop and investigate drift with the DBA.
+   The workflow checks the MySQL socket and schema before backup. The schema
+   comes from `DATABASE_NAME` in the tier's `ENV_FILE`, using the release's
+   pinned `django-dotenv==1.4.2` parser; it must match both Django settings and
+   the live `SELECT DATABASE()`.
+   There is no operator-entered schema or project.
+4. The workflow must create and find exactly one `SUCCESSFUL` on-demand backup
+   on the target instance for this run and attempt before `migrate --noinput`.
+   Confirm the built SHA, backup ID, `migrate --check`, and `showmigrations`
+   results in the summary before releasing the writer hold.
 
-Restrict allowed refs and configure reviewers on the `dev` environment. The
-dispatcher needs permission to create and list backups in the SQL-owning project.
-The workflow and migration release are checked out separately; update the release
-pin before using this workflow for a different upgrade.
+**On failure, do not automatically retry, restore, or resume writers.** Inspect
+the summary, backup ID and actual database state with the DBA first. MySQL may
+retain partial schema changes. Restoring in place rewinds **every schema on
+the instance** and loses writes after the backup's recovery point. A higher-tier
+retry requires a new dispatch and a fresh window/writer confirmation, not
+**Re-run jobs**.
 
-**If a step fails, do not automatically retry or restore.** Inspect the run
-summary, backup ID, and database first. Concurrent writes can conflict with the
-migration, and MySQL can retain partially applied schema changes. An in-place
-restore rewinds **every schema on the instance**, losing writes made after the
-backup's recovery point.
+For offline regression tests, run `python -m unittest discover -s .github/tests -v`
+with Python 3.12, `PyYAML` and `django-dotenv` from `requirements.txt`. The tests
+use local fixtures, not GitHub, cloud credentials, Docker, or a database.
