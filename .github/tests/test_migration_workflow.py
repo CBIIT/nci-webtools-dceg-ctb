@@ -1,6 +1,5 @@
 """Offline tests for the actual dispatch steps; no GitHub, Google Cloud, or MySQL access."""
 
-import hashlib
 import os
 import shlex
 import subprocess
@@ -16,10 +15,10 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = yaml.load((ROOT / ".github/workflows/migrate.yml").read_text(), Loader=yaml.BaseLoader)
 JOBS = WORKFLOW["jobs"]
-GUARDS = yaml.load((ROOT / ".github/workflows/migration-project-guards.yml").read_text(), Loader=yaml.BaseLoader)
-UPSTREAM = "CBIIT/nci-webtools-dceg-ctb"
-MANAGED = UPSTREAM + "-cbiit-managed"
+UPSTREAM = "example/upstream"
+MANAGED = "example/deployment-fork"
 FIXTURE_SHA = "1" * 40
+LEGACY_SHA = "2" * 40
 INSTANCE = "approved-sql:region:instance"
 
 
@@ -32,7 +31,13 @@ class MigrationWorkflowTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.temp = Path(temp.name)
-        self.stub("gh", 'printf "%s\\n" "$NAMES"; exit "${LOOKUP_STATUS:-0}"')
+        self.stub("gh", '''case "$2" in
+  "repos/$GITHUB_REPOSITORY/environments/$TIER")
+    printf '%s\\n' "${FOUND_TIER-$TIER}"; exit "${LOOKUP_STATUS:-0}" ;;
+  "repos/$GITHUB_REPOSITORY/actions/workflows/deploy.yml/runs?per_page=1")
+    printf '%s\\n' "$DEPLOY_ROW"; exit "${DEPLOY_STATUS:-0}" ;;
+  *) echo "Unexpected GitHub request: $*" >&2; exit 2 ;;
+esac''')
 
     def stub(self, name, body):
         executable = self.temp / name
@@ -55,113 +60,90 @@ class MigrationWorkflowTests(unittest.TestCase):
             self.assertIn(error, result.stdout)
         return dict(line.split("=", 1) for line in output.read_text().splitlines())
 
-    def route(self, repo, tier, operation="migrate", **overrides):
-        env = dict(GITHUB_REPOSITORY=repo, TIER=tier, OPERATION=operation, WRITERS_QUIESCED="false",
-                   DEFAULT_BRANCH="main", GITHUB_REF="refs/heads/main", NAMES="dev\nqa\nstage\nprod\ncopilot")
+    def route(self, tier, ref, *, fork=False, operation="check-configuration", **overrides):
+        env = dict(GITHUB_REPOSITORY=MANAGED if fork else UPSTREAM, IS_FORK=str(fork).lower(), TIER=tier,
+                   OPERATION=operation, WRITERS_QUIESCED="false", REF_PROTECTED="true", GITHUB_REF=ref,
+                   DEFAULT_BRANCH="main", GITHUB_SHA=FIXTURE_SHA, DEPLOY_ROW=f"47389577374\tsuccess\t{LEGACY_SHA}")
         return self.shell(step("tier", "lookup")["run"], **{**env, **overrides})
 
-    def settings(self, route, **overrides):
-        env = {key: "true" for key in step("configuration", "settings")["env"] if key.startswith("HAS_")}
-        env.update(TIER=route["name"], APP_GUARD=route["app_guard"], SQL_GUARD=route["sql_guard"],
-                   RELEASE_PIN=route["release_pin"], RELEASE_VARIABLE=route["release_variable"],
-                   CONFIGURED_SHA=FIXTURE_SHA)
-        return self.shell(step("configuration", "settings")["run"], **{**env, **overrides})
-
-    def test_allowed_routes_select_independent_guards_and_exact_release(self):
-        for tier, repo, sha in (
-            ("dev", UPSTREAM, "c5470653fb356f668941fac7af106f3f9a574e64"),
-            ("qa", UPSTREAM, "b983b281f5aa67ccbe6fea41eeddbd5f4b469055"),
-            ("stage", MANAGED, FIXTURE_SHA), ("prod", MANAGED, FIXTURE_SHA),
-        ):
+    def test_normal_routes_use_the_exact_dispatch_commit(self):
+        for tier, ref, fork in (("dev", "refs/heads/dev", False), ("qa", "refs/heads/release_qa", False),
+                                ("stage", "refs/tags/release-1", True), ("prod", "refs/tags/release-1", True)):
             for operation in ("check-configuration", "migrate"):
                 with self.subTest(tier=tier, operation=operation):
-                    confirm = "true" if tier != "dev" and operation == "migrate" else "false"
-                    route = self.route(repo, tier, operation, WRITERS_QUIESCED=confirm)
-                    self.assertEqual(route["name"], tier)
-                    for role in ("app", "sql"):
-                        guard = "GCP_DEV_PROJECT_ID" if tier == "dev" else f"GCP_{tier.upper()}_{role.upper()}_PROJECT_ID"
-                        self.assertEqual(route[f"{role}_guard"], guard)
-                    if repo == MANAGED:
-                        self.assertEqual(route["release_variable"], f"MIGRATION_{tier.upper()}_RELEASE_SHA")
-                    self.assertEqual(self.settings(route), {"release_sha": sha})
+                    route = self.route(tier, ref, fork=fork, operation=operation, DEPLOY_STATUS="1",
+                                       WRITERS_QUIESCED="false" if tier == "dev" else "true")
+                    self.assertEqual(route, {"name": tier, "release_sha": FIXTURE_SHA})
 
     def test_unavailable_routes_never_publish_an_environment(self):
-        for repo, tiers in ((UPSTREAM, ("stage", "prod", "copilot", "")), (MANAGED, ("dev", "qa")),
-                            ("another/ctb", ("dev", "prod"))):
-            for tier in tiers:
-                for operation in ("check-configuration", "migrate"):
-                    with self.subTest(repo=repo, tier=tier, operation=operation):
-                        self.assertEqual(self.route(repo, tier, operation, error="Unsupported repository/tier"), {})
-        self.assertEqual(self.route(UPSTREAM, "dev", "typo", error="Choose check-configuration or migrate"), {})
-        self.assertEqual(self.route(UPSTREAM, "dev", NAMES="dev-other", error="is not configured"), {})
-        self.assertEqual(self.route(UPSTREAM, "dev", LOOKUP_STATUS="1", error="Could not list"), {})
+        for fork, tier in ((False, "stage"), (False, "prod"), (True, "dev"), (True, "qa"), (False, "copilot")):
+            with self.subTest(fork=fork, tier=tier):
+                self.assertEqual(self.route(tier, "refs/heads/main", fork=fork, error="Unsupported tier"), {})
+        self.route("dev", "refs/heads/dev", operation="typo", error="Choose check-configuration or migrate")
+        for overrides in ({"FOUND_TIER": "dev-other"}, {"LOOKUP_STATUS": "1"}):
+            self.assertEqual(self.route("dev", "refs/heads/dev", error="Cannot verify the existing", **overrides), {})
 
-    def test_write_dispatch_requires_default_branch_and_nondev_writer_hold(self):
-        for repo, tier in ((UPSTREAM, "qa"), (MANAGED, "stage"), (MANAGED, "prod")):
-            with self.subTest(tier=tier):
-                self.assertEqual(self.route(repo, tier, error="all writers are stopped"), {})
-        self.assertEqual(self.route(UPSTREAM, "dev", GITHUB_REF="refs/tags/main", error="default branch"), {})
+    def test_writes_require_protected_tier_ref_and_nondev_writer_hold(self):
+        for tier, ref, fork in (("dev", "refs/heads/main", False), ("qa", "refs/heads/release_dev", False),
+                                ("stage", "refs/heads/release_qa", True), ("prod", "refs/heads/main", True)):
+            self.assertEqual(self.route(tier, ref, fork=fork, operation="migrate", WRITERS_QUIESCED="true",
+                                        error="deployed release tag"), {})
+        for tier, ref, fork in (("qa", "refs/heads/main", False), ("prod", "refs/tags/release", True)):
+            self.route(tier, ref, fork=fork, REF_PROTECTED="false")
+            self.assertEqual(self.route(tier, ref, fork=fork, operation="migrate", REF_PROTECTED="false",
+                                        WRITERS_QUIESCED="true", error="protected deployment ref"), {})
+            self.assertEqual(self.route(tier, ref, fork=fork, operation="migrate", error="drained writers"), {})
 
-    def test_missing_guards_and_missing_or_mutable_managed_releases_block(self):
-        route = self.route(MANAGED, "prod", "check-configuration")
-        for setting in ("APP", "SQL"):
-            self.settings(route, **{f"HAS_{setting}_GUARD": "false"}, error=f"GCP_PROD_{setting}_PROJECT_ID")
-        self.settings(route, HAS_ENV_FILE="false", error="ENV_FILE")
-        for invalid in ("", "main", "abc1234", FIXTURE_SHA + "\nother=value"):
-            with self.subTest(invalid=invalid):
-                self.assertEqual(self.settings(route, CONFIGURED_SHA=invalid, error="MIGRATION_PROD_RELEASE_SHA"), {})
+    def test_legacy_qa_uses_only_the_recorded_successful_deployment(self):
+        for operation in ("check-configuration", "migrate"):
+            self.assertEqual(self.route("qa", "refs/heads/main", operation=operation, WRITERS_QUIESCED="true"),
+                             {"name": "qa", "release_sha": LEGACY_SHA})
+        for row in ("", f"999\tsuccess\t{LEGACY_SHA}", f"47389577374\tfailure\t{LEGACY_SHA}"):
+            self.assertEqual(self.route("qa", "refs/heads/main", DEPLOY_ROW=row, error="legacy QA deployment"), {})
+        self.route("qa", "refs/heads/main", DEPLOY_STATUS="1", error="Could not verify the legacy")
+        self.route("qa", "refs/heads/main", DEPLOY_ROW="47389577374\tsuccess\tmain", error="immutable")
+        self.route("dev", "refs/heads/dev", GITHUB_SHA=FIXTURE_SHA + "\nother=value", error="immutable")
 
-    def test_qa_uses_repository_variables_without_secret_fallback(self):
-        guard_job = JOBS["project_guards"]
-        self.assertNotIn("environment", guard_job)
-        self.assertNotIn("environment", GUARDS["jobs"]["guards"])
-        self.assertEqual(guard_job["uses"], "./.github/workflows/migration-project-guards.yml")
-        route = self.route(UPSTREAM, "qa", "check-configuration")
-        for role in ("app", "sql"):
-            name = route[f"{role}_guard"]
-            selection = f"case(needs.tier.outputs.name == 'qa', vars.{name}, secrets[needs.tier.outputs.{role}_guard])"
-            self.assertEqual(guard_job["secrets"][f"{role}_project"], "${{ " + selection + " }}")
-            output = f"needs.project_guards.outputs.{role}_digest"
-            self.assertEqual(step("configuration", "settings")["env"][f"HAS_{role.upper()}_GUARD"],
-                             "${{ " + output + " != '' }}")
-            self.assertEqual(step("Migrate", "target")["env"][f"ALLOWED_{role.upper()}_DIGEST"], "${{ " + output + " }}")
+    def test_qa_requires_only_the_five_deployment_secrets(self):
+        settings = step("configuration", "settings")
+        required = ("PROJECT_ID", "WORKLOAD_IDENTITY_PROVIDER", "SERVICE_ACCOUNT", "CLOUD_SQL_INSTANCES", "ENV_FILE")
+        env = {f"HAS_{name}": "true" for name in required}
+        self.assertEqual({k: v for k, v in settings["env"].items() if k.startswith("HAS_")},
+                         {f"HAS_{name}": "${{ secrets." + name + " != '' }}" for name in required})
+        self.assertEqual(step("tier", "approvals")["if"], "inputs.environment != 'qa'")
+        self.shell(settings["run"], TIER="qa", RELEASE_SHA=LEGACY_SHA, **env)
+        self.shell(settings["run"], TIER="qa", RELEASE_SHA="", error="did not receive the selected", **env)
+        env.update(HAS_PROJECT_ID="false", HAS_ENV_FILE="false")
+        self.shell(settings["run"], TIER="qa", RELEASE_SHA=LEGACY_SHA, error="PROJECT_ID ENV_FILE", **env)
 
-    def project_digests(self, app, sql):
-        return self.shell(GUARDS["jobs"]["guards"]["steps"][0]["run"], APP_PROJECT=app, SQL_PROJECT=sql)
-
-    def test_only_nonempty_approved_ids_produce_fingerprints(self):
-        route = self.route(UPSTREAM, "qa", "check-configuration")
-        for app, sql in (("", "sql-owner"), ("app-owner", ""), ("", ""), ("same-owner", "same-owner")):
-            with self.subTest(app=app, sql=sql):
-                result = self.project_digests(app, sql)
-                self.assertEqual(result, {f"{role}_digest": hashlib.sha256(value.encode()).hexdigest()
-                                          for role, value in (("app", app), ("sql", sql)) if value})
-                settings = {f"HAS_{role.upper()}_GUARD": str(f"{role}_digest" in result).lower()
-                            for role in ("app", "sql")}
-                missing = [route[f"{role}_guard"] for role in ("app", "sql") if f"{role}_digest" not in result]
-                self.settings(route, error=" ".join(missing) if missing else None, **settings)
-
-    def test_target_rejects_misdirection_and_stale_confirmations(self):
-        guards = self.project_digests("approved-app", "approved-sql")
-        env = dict(TIER="qa", APP_PROJECT="approved-app", INSTANCE=INSTANCE, RELEASE_SHA=FIXTURE_SHA,
-                   ALLOWED_APP_DIGEST=guards["app_digest"], ALLOWED_SQL_DIGEST=guards["sql_digest"], GITHUB_RUN_ATTEMPT="1")
+    def test_qa_uses_isolated_target_but_other_tiers_still_require_approvals(self):
+        env = dict(TIER="qa", APP_PROJECT="approved-app", INSTANCE=INSTANCE, GITHUB_RUN_ATTEMPT="1",
+                   ALLOWED_APP_DIGEST="", ALLOWED_SQL_DIGEST="")
         run = step("Migrate", "target")["run"]
         self.shell(run, **env)
-        for changes, error in (
-            ({"APP_PROJECT": "approved-sql"}, "approved app project"),
-            ({"INSTANCE": "approved-app:region:instance"}, "approved SQL project"),
-            ({"APP_PROJECT": "Approved-app"}, "approved app project"),
-            ({"APP_PROJECT": "", "ALLOWED_APP_DIGEST": ""}, "approved app project"),
-            ({"ALLOWED_SQL_DIGEST": ""}, "approved SQL project"),
-            ({"INSTANCE": INSTANCE + "," + INSTANCE}, "one Cloud SQL connection name"),
-            ({"RELEASE_SHA": ""}, "immutable release SHA"),
-            ({"GITHUB_RUN_ATTEMPT": "2"}, "new dispatch"),
-        ):
-            with self.subTest(changes=changes):
-                self.shell(run, error=error, **{**env, **changes})
+        self.shell(run, error="one Cloud SQL connection name", **{**env, "INSTANCE": INSTANCE + "," + INSTANCE})
+        self.shell(run, error="app project", **{**env, "APP_PROJECT": ""})
+        self.shell(run, error="new dispatch", **{**env, "GITHUB_RUN_ATTEMPT": "2"})
+
+        approvals = step("tier", "approvals")["run"]
+        for app, sql in (("", "sql"), ("app", "")):
+            self.assertEqual(self.shell(approvals, APP=app, SQL=sql, error="Missing independent"), {})
+        digests = self.shell(approvals, APP="approved-app", SQL="approved-sql")
+        for tier in ("dev", "stage", "prod"):
+            self.shell(run, error="independent approval", **{**env, "TIER": tier})
+            selected = {**env, "TIER": tier, "ALLOWED_APP_DIGEST": digests["app_digest"],
+                        "ALLOWED_SQL_DIGEST": digests["sql_digest"]}
+            self.shell(run, **selected)
+            for change in ({"APP_PROJECT": "Approved-app"}, {"INSTANCE": "other:region:instance"}):
+                self.shell(run, error="independent approval", **{**selected, **change})
 
     def test_image_build_uses_only_the_approved_commit(self):
-        release = self.shell("""
+        releases = self.shell("""
+            git init -q .
+            echo dispatched > Dockerfile
+            git add Dockerfile
+            git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm dispatch
+            echo "dispatch=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
             git init -q migration-release
             cd migration-release
             echo approved > Dockerfile
@@ -172,11 +154,12 @@ class MigrationWorkflowTests(unittest.TestCase):
         """)
         self.stub("docker", 'test "$1" = build && cat > context.tar')
         build = step("Migrate", "build")["run"]
-        self.shell(build, RELEASE_SHA=FIXTURE_SHA, error="not the approved release")
+        self.shell(build, GITHUB_SHA=releases["dispatch"], RELEASE_SHA=FIXTURE_SHA, error="not the approved release")
         self.assertFalse((self.temp / "context.tar").exists())
-        self.assertEqual(self.shell(build, RELEASE_SHA=release["sha"]), release)
-        with tarfile.open(self.temp / "context.tar") as archive:
-            self.assertEqual(archive.extractfile("Dockerfile").read(), b"approved\n")
+        for sha, content in ((releases["dispatch"], b"dispatched\n"), (releases["sha"], b"approved\n")):
+            self.assertEqual(self.shell(build, GITHUB_SHA=releases["dispatch"], RELEASE_SHA=sha), {"sha": sha})
+            with tarfile.open(self.temp / "context.tar") as archive:
+                self.assertEqual(archive.extractfile("Dockerfile").read(), content)
 
     def test_connected_target_uses_env_file_socket_and_live_schema(self):
         check = shlex.split(step("Migrate", "verify")["run"])[-1]  # Image's python3 -c payload
@@ -248,21 +231,30 @@ esac""")
         self.assertEqual(inputs["operation"]["default"], "check-configuration")
         self.assertEqual(inputs["writers_quiesced"]["default"], "false")
         self.assertNotIn("environment", JOBS["tier"])
-        self.assertEqual(JOBS["project_guards"]["needs"], "tier")
-        self.assertEqual(JOBS["configuration"]["needs"], ["tier", "project_guards"])
+        self.assertEqual(JOBS["configuration"]["needs"], "tier")
+        self.assertEqual(JOBS["configuration"]["permissions"], {})
         job = JOBS["Migrate"]
-        self.assertEqual(job["needs"], ["tier", "project_guards", "configuration"])
+        self.assertEqual(job["needs"], ["tier", "configuration"])
         self.assertEqual(job["if"], "inputs.operation == 'migrate'")
         for bound in (job, JOBS["configuration"]):
             self.assertEqual(bound["environment"], "${{ needs.tier.outputs.name }}")
         checkout = next(s for s in job["steps"] if s.get("with", {}).get("path") == "migration-release")
         self.assertEqual(checkout["with"]["ref"], "${{ env.RELEASE_SHA }}")
-        self.assertEqual(job["env"]["RELEASE_SHA"], "${{ needs.configuration.outputs.release_sha }}")
+        self.assertEqual(checkout["if"], "env.RELEASE_SHA != github.sha")
+        self.assertEqual(job["env"]["RELEASE_SHA"], "${{ needs.tier.outputs.release_sha }}")
         gates = ["target", "build", "auth", "verify", "backup", "migrate"]
         self.assertEqual([s["id"] for s in job["steps"] if s.get("id") in gates], gates)
         for gate in gates:
             self.assertNotIn("continue-on-error", step("Migrate", gate))
             self.assertNotIn("if", step("Migrate", gate))
+
+    def test_summary_distinguishes_the_dispatch_and_legacy_application_commits(self):
+        run = next(s["run"] for s in JOBS["Migrate"]["steps"] if s.get("name") == "Summary")
+        self.shell(run, TIER="qa", GITHUB_REF="refs/heads/main", GITHUB_SHA=FIXTURE_SHA,
+                   RELEASE_SHA=LEGACY_SHA, BUILT_SHA=LEGACY_SHA)
+        summary = (self.temp / "summary").read_text()
+        self.assertIn(f"| Dispatch commit | `{FIXTURE_SHA}` |", summary)
+        self.assertIn(f"| Built migration commit | `{LEGACY_SHA}` |", summary)
 
 
 if __name__ == "__main__":
