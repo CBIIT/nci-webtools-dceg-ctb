@@ -23,10 +23,14 @@ app workflow run (including dev runs) and successful. It never substitutes the
 workflow and helper and dispatch from its protected ref. Do not retag an
 already deployed release.
 
-**Required settings.** QA reuses the same five environment secrets as deployment:
+**Required settings.** The [migration environment variable inventory](docs/migration-environment-variables.md)
+lists each setting's scope, purpose, and whether it was reused, newly required, or is no longer read.
+It includes the [`gh` and `gcloud` lookups for dev and QA](docs/migration-environment-variables.md#how-we-found-the-dev-and-qa-values)
+and [how to verify the stage and prod project IDs](docs/migration-environment-variables.md#how-to-verify-the-stage-and-prod-values).
+QA reuses the same five environment secrets as deployment:
 `PROJECT_ID`, `CLOUD_SQL_INSTANCES` (one `project:region:instance`), `ENV_FILE`,
-`SERVICE_ACCOUNT`, and `WORKLOAD_IDENTITY_PROVIDER`. QA's write access is
-isolated to QA; the workflow no longer reads its two repository project
+`SERVICE_ACCOUNT`, and `WORKLOAD_IDENTITY_PROVIDER`. The deployment account's
+write access must be limited to QA; the workflow no longer reads its two repository project
 variables or same-named secrets. There is nothing to create, move, or delete.
 Other tiers reuse the same five environment secret names but retain their
 independent repository approvals: `GCP_DEV_PROJECT_ID` for both dev projects,
