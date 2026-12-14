@@ -4,14 +4,25 @@ Chernobyl Tissue Bank
 ### Run Django Migrations (NCIATWP-11038)
 
 Run **Actions > Run Django Migrations > Run workflow** in the repository that
-deploys the tier. Select one existing GitHub environment and the same ref used
-to deploy the application. The workflow builds the exact dispatch commit, not
-the current tip of a branch. No release-SHA variable is needed.
+deploys the tier. Select one existing GitHub environment and the dispatch ref
+below. The workflow builds the selected application commit, not the current
+tip of a branch. No release-SHA variable is needed.
 
-| Where | Tier | Ref for a migration write |
+| Where | Tier | Workflow ref for a migration write |
 | --- | --- | --- |
 | Upstream | `dev`, `qa` | Protected deployed branch named for the tier or ending in `_dev` / `_qa` for that tier |
-| Managed deployment fork | `stage`, `prod` | The same protected release tag used to deploy that tier |
+| Managed deployment fork | `stage`, `prod` | Protected default branch; supply the app's release tag and deployment run ID as inputs |
+
+**Stage and prod:** Deploy the app with **Build and Deploy (CBIIT)** from a
+normal release tag, selecting `stage` or `prod`. Then dispatch **Run Django
+Migrations** from the managed repo's default branch. Select the same
+environment, set `release_tag` to that tag, and set `deploy_run_id` to the number
+after `/actions/runs/` in the successful deployment URL. The workflow verifies
+that the run deployed the same tag and commit to the selected environment,
+then builds from that commit. It does not check what is currently serving:
+use the deployment still live in that environment and block newer deployments
+during the migration window. If the release cannot run against the current
+schema, coordinate a compatible rollout with the DBA before promoting it.
 
 **First QA migration only:** The [recorded QA deployment](https://github.com/CBIIT/nci-webtools-dceg-ctb/actions/runs/47389577374)
 predates the migration workflow. After merge, select `main`, `qa`, and
@@ -41,15 +52,19 @@ scoped to each environment, with no repository or organization fallbacks.
 The runner needs federation, SQL connection and backup create/list access;
 the database account needs migration privileges.
 
-**Ref protection.** Install `.github/workflows/migrate.yml` on the default
-branch and include it and `.github/scripts/migration-backup.sh` on deployment
-refs used for dispatch. The fork flag selects eligible tiers; cloud federation
+**Ref protection.** Install `.github/workflows/migrate.yml` and
+`.github/scripts/migration-backup.sh` on the default branch and on any other
+refs used to dispatch migrations. Stage and prod release tags do not need
+either file or tag protection; the migrations run from the default branch.
+The fork flag selects eligible tiers; cloud federation
 must trust the **actual deployment repository and environment**, not just any
 fork with an environment of that name. Repository owners must protect write
-refs (including `main` for the first QA write), restrict who can update them,
-and configure environment reviewers and allowed refs alongside existing app
-deployment rules. A settings check can run on an unprotected ref; a migration
-cannot. The workflow does not change repository protections.
+refs (including the default branch for stage, prod, and the first QA write), restrict
+who can update them, and configure environment reviewers and allowed refs.
+The `stage` and `prod` environments must allow both the default branch for
+migration and the release tags used for app deployment. A settings check can
+run on an unprotected workflow ref; a migration cannot. The workflow does not
+change repository protections.
 
 1. Select the target tier and run `check-configuration` (default). The
    workflow verifies the environment exists before binding a job to it.

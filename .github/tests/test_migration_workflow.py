@@ -1,5 +1,6 @@
 """Offline tests for the actual dispatch steps; no GitHub, Google Cloud, or MySQL access."""
 
+import json
 import os
 import shlex
 import subprocess
@@ -19,6 +20,10 @@ UPSTREAM = "example/upstream"
 MANAGED = "example/deployment-fork"
 FIXTURE_SHA = "1" * 40
 LEGACY_SHA = "2" * 40
+DEPLOYED_SHA = "3" * 40
+RELEASE_TAG = "release/v1"
+MANAGED_RUN = {"path": ".github/workflows/deploy.yaml", "event": "workflow_dispatch", "status": "completed",
+               "conclusion": "success", "head_sha": DEPLOYED_SHA, "head_branch": RELEASE_TAG, "run_attempt": 2}
 INSTANCE = "approved-sql:region:instance"
 
 
@@ -36,6 +41,12 @@ class MigrationWorkflowTests(unittest.TestCase):
     printf '%s\\n' "${FOUND_TIER-$TIER}"; exit "${LOOKUP_STATUS:-0}" ;;
   "repos/$GITHUB_REPOSITORY/actions/workflows/deploy.yml/runs?per_page=1")
     printf '%s\\n' "$DEPLOY_ROW"; exit "${DEPLOY_STATUS:-0}" ;;
+  "repos/$GITHUB_REPOSITORY/commits/tags%2Frelease%2Fv1")
+    printf '%s\\n' "$TAG_SHA"; exit "${TAG_STATUS:-0}" ;;
+  "repos/$GITHUB_REPOSITORY/actions/runs/42")
+    printf '%s\\n' "$RUN_JSON"; exit "${RUN_STATUS:-0}" ;;
+  "repos/$GITHUB_REPOSITORY/actions/runs/42/attempts/2/jobs")
+    printf '%s\\n' "$JOBS_JSON"; exit "${JOBS_STATUS:-0}" ;;
   *) echo "Unexpected GitHub request: $*" >&2; exit 2 ;;
 esac''')
 
@@ -67,11 +78,10 @@ esac''')
         return self.shell(step("tier", "lookup")["run"], **{**env, **overrides})
 
     def test_normal_routes_use_the_exact_dispatch_commit(self):
-        for tier, ref, fork in (("dev", "refs/heads/dev", False), ("qa", "refs/heads/release_qa", False),
-                                ("stage", "refs/tags/release-1", True), ("prod", "refs/tags/release-1", True)):
+        for tier, ref in (("dev", "refs/heads/dev"), ("qa", "refs/heads/release_qa")):
             for operation in ("check-configuration", "migrate"):
                 with self.subTest(tier=tier, operation=operation):
-                    route = self.route(tier, ref, fork=fork, operation=operation, DEPLOY_STATUS="1",
+                    route = self.route(tier, ref, operation=operation, DEPLOY_STATUS="1",
                                        WRITERS_QUIESCED="false" if tier == "dev" else "true")
                     self.assertEqual(route, {"name": tier, "release_sha": FIXTURE_SHA})
 
@@ -84,15 +94,55 @@ esac''')
             self.assertEqual(self.route("dev", "refs/heads/dev", error="Cannot verify the existing", **overrides), {})
 
     def test_writes_require_protected_tier_ref_and_nondev_writer_hold(self):
-        for tier, ref, fork in (("dev", "refs/heads/main", False), ("qa", "refs/heads/release_dev", False),
-                                ("stage", "refs/heads/release_qa", True), ("prod", "refs/heads/main", True)):
-            self.assertEqual(self.route(tier, ref, fork=fork, operation="migrate", WRITERS_QUIESCED="true",
-                                        error="deployed release tag"), {})
-        for tier, ref, fork in (("qa", "refs/heads/main", False), ("prod", "refs/tags/release", True)):
-            self.route(tier, ref, fork=fork, REF_PROTECTED="false")
-            self.assertEqual(self.route(tier, ref, fork=fork, operation="migrate", REF_PROTECTED="false",
-                                        WRITERS_QUIESCED="true", error="protected deployment ref"), {})
-            self.assertEqual(self.route(tier, ref, fork=fork, operation="migrate", error="drained writers"), {})
+        for tier, ref in (("dev", "refs/heads/main"), ("qa", "refs/heads/release_dev")):
+            self.assertEqual(self.route(tier, ref, operation="migrate", WRITERS_QUIESCED="true",
+                                        error="tier's deployed branch"), {})
+        self.route("qa", "refs/heads/main", REF_PROTECTED="false")
+        self.assertEqual(self.route("qa", "refs/heads/main", operation="migrate", REF_PROTECTED="false",
+                                    WRITERS_QUIESCED="true", error="protected workflow ref"), {})
+        self.assertEqual(self.route("qa", "refs/heads/main", operation="migrate", error="drained writers"), {})
+
+    def managed_route(self, tier, ref="refs/heads/main", *, run=MANAGED_RUN, deployed_to=None, **overrides):
+        job = {"name": "Deploy", "head_sha": DEPLOYED_SHA, "conclusion": "success",
+               "steps": [{"name": f"Deploy App - {deployed_to or tier}", "conclusion": "success"}]}
+        env = dict(RELEASE_TAG=RELEASE_TAG, DEPLOY_RUN_ID="42", TAG_SHA=DEPLOYED_SHA,
+                   RUN_JSON=json.dumps(run), JOBS_JSON=json.dumps({"jobs": [job]}))
+        return self.route(tier, ref, fork=True, **{**env, **overrides})
+
+    def test_managed_tiers_use_verified_tag_commit_and_dispatch_from_default_branch(self):
+        for tier in ("stage", "prod"):
+            with self.subTest(tier=tier):
+                selected = {"name": tier, "release_sha": DEPLOYED_SHA}
+                self.assertEqual(self.managed_route(tier, REF_PROTECTED="false"), selected)
+                self.assertEqual(self.managed_route(tier, operation="migrate", WRITERS_QUIESCED="true"), selected)
+                self.assertEqual(self.managed_route(tier, f"refs/tags/{RELEASE_TAG}", operation="migrate",
+                                                    WRITERS_QUIESCED="true", error="from the default branch"), {})
+                self.assertEqual(self.managed_route(tier, operation="migrate", error="drained writers"), {})
+                self.assertEqual(self.managed_route(tier, operation="migrate", WRITERS_QUIESCED="true",
+                                                    REF_PROTECTED="false", error="protected workflow ref"), {})
+
+    def test_managed_tiers_reject_each_others_deployments_from_the_same_tag(self):
+        for tier, deployed_to in (("prod", "stage"), ("stage", "prod")):
+            with self.subTest(tier=tier):
+                self.assertEqual(self.managed_route(tier, deployed_to=deployed_to, operation="migrate",
+                                                    WRITERS_QUIESCED="true",
+                                                    error=f"did not successfully deploy to {tier}"), {})
+
+    def test_managed_tiers_reject_missing_or_mismatched_deployment_evidence(self):
+        for overrides, error in (
+            ({"RELEASE_TAG": ""}, "valid release tag"),
+            ({"DEPLOY_RUN_ID": "42/jobs"}, "numeric deployment run ID"),
+            ({"TAG_STATUS": "1"}, "Could not resolve the release tag"),
+            ({"TAG_SHA": FIXTURE_SHA}, "successful CBIIT app deployment"),
+            ({"RUN_STATUS": "1"}, "successful CBIIT app deployment"),
+            ({"run": {**MANAGED_RUN, "path": ".github/workflows/deploy.yml"}}, "successful CBIIT app deployment"),
+            ({"run": {**MANAGED_RUN, "head_branch": "another-tag"}}, "successful CBIIT app deployment"),
+            ({"run": {**MANAGED_RUN, "conclusion": "failure"}}, "successful CBIIT app deployment"),
+            ({"JOBS_STATUS": "1"}, "did not successfully deploy to prod"),
+        ):
+            with self.subTest(overrides=overrides):
+                self.assertEqual(self.managed_route("prod", operation="migrate", WRITERS_QUIESCED="true",
+                                                    error=error, **overrides), {})
 
     def test_legacy_qa_uses_only_the_recorded_successful_deployment(self):
         for operation in ("check-configuration", "migrate"):
