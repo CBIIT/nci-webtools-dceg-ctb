@@ -1,120 +1,106 @@
 # isb-cgc-ctb
 Chernobyl Tissue Bank
 
-## Authentication runtime
+### Run Django Migrations (NCIATWP-11038)
 
-The application targets Python 3.12, Django 5.2 LTS, and django-allauth 65.x.
-Exact versions, including django-two-factor-auth, django-otp, and Axes, are pinned
-in `requirements.txt`. The deployment Dockerfile selects Python 3.12 explicitly;
-the GitHub deployment workflows build that image rather than selecting a host
-Python interpreter.
+Run **Actions > Run Django Migrations > Run workflow** in the repository that
+deploys the tier. Select one existing GitHub environment and the dispatch ref
+below. The workflow builds the selected application commit, not the current
+tip of a branch. No release-SHA variable is needed.
 
-The custom authentication backend retains its existing import path for stored
-sessions, but delegates password checks to allauth. Password-reset handling keeps
-CTB's inactive-account email and uses allauth's public form implementation for
-active and unknown addresses. Empty password-policy allowance entries no longer
-match the temporarily blank username used during signup validation.
+| Where | Tier | Workflow ref for a migration write |
+| --- | --- | --- |
+| Upstream | `dev`, `qa` | Protected deployed branch named for the tier or ending in `_dev` / `_qa` for that tier |
+| Managed deployment fork | `stage`, `prod` | Protected default branch; supply the app's release tag and deployment run ID as inputs |
 
-Axes uses its database handler outside `IS_DEV` mode because Django's database
-cache does not provide the atomic counters required by the Axes cache handler.
-The existing local-development dummy handler is unchanged.
+**Stage and prod:** Deploy the app with **Build and Deploy (CBIIT)** from a
+normal release tag, selecting `stage` or `prod`. Then dispatch **Run Django
+Migrations** from the managed repo's default branch. Select the same
+environment, set `release_tag` to that tag, and set `deploy_run_id` to the number
+after `/actions/runs/` in the successful deployment URL. The workflow verifies
+that the run deployed the same tag and commit to the selected environment,
+then builds from that commit. It does not check what is currently serving:
+use the deployment still live in that environment and block newer deployments
+during the migration window. If the release cannot run against the current
+schema, coordinate a compatible rollout with the DBA before promoting it.
 
-The application still starts its existing daily-management thread from WSGI.
-The unused, Django-5-incompatible django-cron wrapper has been removed; this does
-not move jobs to a new scheduler. Set `DAILY_MANAGEMENT_ENABLED=False` when jobs
-must not run. No migrations are executed at application startup.
+**First QA migration only:** The [recorded QA deployment](https://github.com/CBIIT/nci-webtools-dceg-ctb/actions/runs/47389577374)
+predates the migration workflow. After merge, select `main`, `qa`, and
+`check-configuration`. For this release only, the workflow uses the app commit
+from that successful GitHub deployment and the backup helper from `main`.
+At dispatch, the exception requires that run to still be the latest upstream
+app workflow run (including dev runs) and successful. It never substitutes the
+`main` application code. If this check fails, deploy a release containing the
+workflow and helper and dispatch from its protected ref. Do not retag an
+already deployed release.
 
-## Isolated regression tests
+**Required settings.** The [migration environment variable inventory](docs/migration-environment-variables.md)
+lists each setting's scope, purpose, and whether it was reused, newly required, or is no longer read.
+It includes the [`gh` and `gcloud` lookups for dev and QA](docs/migration-environment-variables.md#how-we-found-the-dev-and-qa-values)
+and [how to verify the stage and prod project IDs](docs/migration-environment-variables.md#how-to-verify-the-stage-and-prod-values).
+QA reuses the same five environment secrets as deployment:
+`PROJECT_ID`, `CLOUD_SQL_INSTANCES` (one `project:region:instance`), `ENV_FILE`,
+`SERVICE_ACCOUNT`, and `WORKLOAD_IDENTITY_PROVIDER`. The deployment account's
+write access must be limited to QA; the workflow no longer reads its two repository project
+variables or same-named secrets. There is nothing to create, move, or delete.
+Other tiers reuse the same five environment secret names but retain their
+independent repository approvals: `GCP_DEV_PROJECT_ID` for both dev projects,
+`GCP_STAGE_APP_PROJECT_ID` and `GCP_STAGE_SQL_PROJECT_ID` for stage, and
+`GCP_PROD_APP_PROJECT_ID` and `GCP_PROD_SQL_PROJECT_ID` for prod. Do not
+derive these approvals from the targets under test. Keep deployment credentials
+scoped to each environment, with no repository or organization fallbacks.
+The runner needs federation, SQL connection and backup create/list access;
+the database account needs migration privileges.
 
-Run these commands only with the test settings, not deployment settings:
+**Ref protection.** Install `.github/workflows/migrate.yml` and
+`.github/scripts/migration-backup.sh` on the default branch and on any other
+refs used to dispatch migrations. Stage and prod release tags do not need
+either file or tag protection; the migrations run from the default branch.
+The fork flag selects eligible tiers; cloud federation
+must trust the **actual deployment repository and environment**, not just any
+fork with an environment of that name. Repository owners must protect write
+refs (including the default branch for stage, prod, and the first QA write), restrict
+who can update them, and configure environment reviewers and allowed refs.
+The `stage` and `prod` environments must allow both the default branch for
+migration and the release tags used for app deployment. A settings check can
+run on an unprotected workflow ref; a migration cannot. The workflow does not
+change repository protections.
 
-```bash
-python manage.py test accounts ctb adminrestrict --settings=ctb.test_settings --noinput
-```
+1. Select the target tier and run `check-configuration` (default). The
+   workflow verifies the environment exists before binding a job to it.
+   The summary reports missing settings by name or shows the selected app
+   commit. Compare it with the successful deployment before writing. The check
+   does not verify cloud IAM, contact MySQL, or create a backup.
+2. **Dev only** may stay online. For **QA, stage, or prod**, obtain an approved
+   maintenance window and a responsible operator/DBA. Before dispatch, block
+   new writes and deployments, stop web, scheduled/cron, worker and external or
+   direct database writers, and verify in-flight transactions have drained.
+   Keep them stopped through approvals, any queue wait, backup, migration and
+   verification. No maintenance controller is provisioned: the workflow
+   neither stops writers nor proves they are idle. Its concurrency lock only
+   serializes migration jobs in this repository. If the window or writer
+   hold cannot be maintained, do not proceed.
+3. Explicitly select `migrate`. For QA/stage/prod, confirm the deployed
+   release, window, and writer hold for **this dispatch**. For the QA upgrade,
+   verify `axes.0009_add_session_hash` is pending; if it is already recorded as
+   applied but `session_hash` is absent, stop and investigate drift with the DBA.
+   The workflow checks the MySQL socket and schema before backup. The schema
+   comes from `DATABASE_NAME` in the tier's `ENV_FILE`, using the release's
+   pinned `django-dotenv==1.4.2` parser; it must match both Django settings and
+   the live `SELECT DATABASE()`.
+   There is no operator-entered schema or project.
+4. The workflow must create and find exactly one `SUCCESSFUL` on-demand backup
+   on the target instance for this run and attempt before `migrate --noinput`.
+   Confirm the built SHA, backup ID, `migrate --check`, and `showmigrations`
+   results in the summary before releasing the writer hold.
 
-`ctb.test_settings` ignores local `.env` files and service credentials, uses
-in-memory SQLite by default, captures email locally, and disables scheduling.
-Google's token exchange and identity response, cloud-storage writes, and
-scheduled-management calls are mocked. These tests do not establish that real
-Google credentials, email delivery, or deployed proxy configuration work.
+**On failure, do not automatically retry, restore, or resume writers.** Inspect
+the summary, backup ID and actual database state with the DBA first. MySQL may
+retain partial schema changes. Restoring in place rewinds **every schema on
+the instance** and loses writes after the backup's recovery point. A higher-tier
+retry requires a new dispatch and a fresh window/writer confirmation, not
+**Re-run jobs**.
 
-The tests cover signup/verification, active/inactive/unknown password resets,
-reset-token reuse, password changes/history/expiration, TOTP/email/backup-token
-login, approval restrictions, lockouts, Google callback integration, public and
-admin pages, authentication templates, application submission/PDF generation,
-and scheduler isolation.
-
-`accounts.test_migrations` starts from the allauth 0.54/Axes 5.20 migration states
-with synthetic records, applies the new package migrations, and checks account
-status, email normalization/verification, Google associations/tokens, password
-hashes/history/expiration, TOTP secrets, and login-attempt deduplication.
-
-The legacy `donors` app has no production migrations. Test settings alone map it
-to `ctb.test_migrations.donors`, so a new MySQL test database can create its tables
-after `auth_user`. These test-only migrations are not enabled in deployment
-settings and do not propose donor/clinical schema changes.
-
-### Docker and disposable MySQL
-
-Use a clean checkout without deployment `.env` files or credentials in the build
-context. The test password below is only for the disposable local MySQL service.
-
-```bash
-docker build --platform linux/amd64 --tag ctb-upgrade:11038 .
-docker run --rm ctb-upgrade:11038 python --version
-docker run --rm ctb-upgrade:11038 python -m pip check
-docker run --rm ctb-upgrade:11038 \
-  python manage.py test accounts ctb adminrestrict --settings=ctb.test_settings --noinput
-
-docker run --detach --name ctb-upgrade-mysql \
-  --env MYSQL_ROOT_PASSWORD=ctb-ci-only --env MYSQL_DATABASE=ctb_upgrade mysql:8.0
-docker exec ctb-upgrade-mysql mysqladmin ping --host=127.0.0.1 --password=ctb-ci-only
-```
-
-After MySQL reports ready, run the migration plan, migrations, pending-migration
-check, and regression suite against that container only:
-
-```bash
-docker run --rm --network container:ctb-upgrade-mysql \
-  --env CTB_TEST_MYSQL_PORT=3306 --env CTB_TEST_MYSQL_PASSWORD=ctb-ci-only \
-  ctb-upgrade:11038 sh -ec '
-    python manage.py migrate --plan --settings=ctb.test_settings
-    python manage.py migrate --noinput --settings=ctb.test_settings
-    python manage.py migrate --check --settings=ctb.test_settings
-    python manage.py test accounts ctb adminrestrict --settings=ctb.test_settings --noinput
-  '
-docker rm --force --volumes ctb-upgrade-mysql
-```
-
-With MySQL's default case-insensitive collation, the upstream lowercase-email
-data migration can retain existing mixed-case values because its equality filter
-already considers them equal. SQLite normalizes the synthetic mixed-case values.
-The rehearsal checks the actual backend behavior and retained account identity;
-shared-tier verification must use its real collation and data.
-
-MySQL does not enforce the conditional unique constraints used by allauth for
-verified and primary email addresses. Django reports that limitation; allauth's
-application-level checks remain important. A pre-existing duplicate template-tag
-name (`session_security_tags`) also produces a system-check warning.
-
-`.github/workflows/test.yml` repeats the deployment-image build and isolated
-SQLite/MySQL checks on pull requests to `dev`. It uses no deployment environment,
-cloud credentials, real accounts, or live database.
-
-## Shared-tier migration gate
-
-Container checks are not permission to migrate or deploy a shared tier. First
-obtain approval, inspect its actual pending migration plan, check account-data
-conflicts and existing JSON validity, verify a protected backup/recovery path,
-and rehearse on an approved isolated copy. Apply package migrations once during
-a controlled rollout without concurrent application or scheduled writes, then
-verify login, verification/approval, 2FA, password-reset, and application flows.
-Recovery must pair compatible code with database state; a package downgrade alone
-does not undo email normalization or other data migrations.
-
-Neither GitHub deployment workflow currently runs migrations. The older
-`shell/database-setup.sh` does, but also changes database users/grants, can import
-seed data, and inserts configuration records. It is not a migration-only utility
-for shared tiers. `shell/database-refresh.sh` drops/recreates a local database.
-The legacy Vagrant/CircleCI scripts are not the Python-3.12 container validation
-path described above.
+For offline regression tests, run `python -m unittest discover -s .github/tests -v`
+with Python 3.12, `PyYAML` and `django-dotenv` from `requirements.txt`. The tests
+use local fixtures, not GitHub, cloud credentials, Docker, or a database.

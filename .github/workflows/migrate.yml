@@ -1,0 +1,404 @@
+name: Run Django Migrations
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target GitHub environment"
+        type: choice
+        required: true
+        default: dev
+        options:
+          - dev
+          - qa
+          - stage
+          - prod
+      operation:
+        description: "Check settings or back up and migrate the selected tier"
+        type: choice
+        required: true
+        default: check-configuration
+        options:
+          - check-configuration
+          - migrate
+      writers_quiesced:
+        description: "QA/stage/prod: selected release matches deployment; approved window active; writers stopped and drained"
+        type: boolean
+        required: false
+        default: false
+      release_tag:
+        description: "Stage/prod only: release tag used to deploy the app"
+        type: string
+        required: false
+      deploy_run_id:
+        description: "Stage/prod only: run ID from the successful app deployment URL"
+        type: string
+        required: false
+
+env:
+  TZ: America/New_York
+  CLOUD_SQL_PROXY_VERSION: v2.14.1
+
+jobs:
+  tier:
+    name: Verify the tier and select the release
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.lookup.outputs.name }}
+      release_sha: ${{ steps.lookup.outputs.release_sha }}
+      app_digest: ${{ steps.approvals.outputs.app_digest }}
+      sql_digest: ${{ steps.approvals.outputs.sql_digest }}
+    steps:
+      - id: lookup
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TIER: ${{ inputs.environment }}
+          IS_FORK: ${{ github.event.repository.fork }}
+          OPERATION: ${{ inputs.operation }}
+          WRITERS_QUIESCED: ${{ inputs.writers_quiesced }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REF_PROTECTED: ${{ github.ref_protected }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          DEPLOY_RUN_ID: ${{ inputs.deploy_run_id }}
+        run: |
+          case "$OPERATION" in
+            check-configuration|migrate) ;;
+            *) echo "::error::Choose check-configuration or migrate."; exit 1 ;;
+          esac
+          case "$IS_FORK:$TIER" in
+            false:dev|false:qa|true:stage|true:prod) ;;
+            *) echo "::error::Unsupported tier: use dev or qa upstream and stage or prod in the deployment fork."; exit 1 ;;
+          esac
+          if [[ ( "$TIER" == stage || "$TIER" == prod ) && "$GITHUB_REF" != "refs/heads/${DEFAULT_BRANCH:?Missing default branch}" ]]; then
+            echo "::error::Run the $TIER migration workflow from the default branch and supply the release tag as an input."
+            exit 1
+          fi
+          if ! name=$(gh api "repos/$GITHUB_REPOSITORY/environments/$TIER" --jq .name) || [[ "$name" != "$TIER" ]]; then
+            echo "::error::Cannot verify the existing '$TIER' GitHub environment. Check the environment name and Actions read access."
+            exit 1
+          fi
+          if [[ "$OPERATION" == migrate ]]; then
+            if [[ "$REF_PROTECTED" != true ]]; then
+              echo "::error::Writes require a protected workflow ref (the default branch for stage/prod)."
+              exit 1
+            fi
+            if [[ "$TIER" != dev && "$WRITERS_QUIESCED" != true ]]; then
+              echo "::error::Confirm the deployed release, active approved window and drained writers for this dispatch."
+              exit 1
+            fi
+          elif [[ "$REF_PROTECTED" != true ]]; then
+            warning="This settings check is read-only. Writes are blocked on this unprotected ref."
+            echo "::warning::$warning"
+            echo "$warning" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          sha=$GITHUB_SHA
+          case "$TIER:$GITHUB_REF" in
+            stage:*|prod:*)
+              if ! git check-ref-format "refs/tags/$RELEASE_TAG" || [[ ! "$DEPLOY_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
+                echo "::error::Supply a valid release tag and numeric deployment run ID for $TIER."
+                exit 1
+              fi
+              tag_ref=$(jq -rn --arg ref "tags/$RELEASE_TAG" '$ref | @uri')
+              if ! sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag_ref" --jq .sha) || [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "::error::Could not resolve the release tag to a commit."
+                exit 1
+              fi
+              run_path="repos/$GITHUB_REPOSITORY/actions/runs/$DEPLOY_RUN_ID"
+              if ! attempt=$(gh api "$run_path" | jq -er --arg tag "$RELEASE_TAG" --arg sha "$sha" '
+                select(.path == ".github/workflows/deploy.yaml" and .event == "workflow_dispatch"
+                  and .status == "completed" and .conclusion == "success"
+                  and .head_branch == $tag and .head_sha == $sha) | .run_attempt'
+              ) || [[ ! "$attempt" =~ ^[1-9][0-9]*$ ]]; then
+                echo "::error::The selected run must be a successful CBIIT app deployment for this release tag and commit."
+                exit 1
+              fi
+              if ! gh api "$run_path/attempts/$attempt/jobs" | jq -e --arg sha "$sha" --arg tier "$TIER" '
+                any(.jobs[]; .name == "Deploy" and .head_sha == $sha and .conclusion == "success"
+                  and any(.steps[]; .name == ("Deploy App - " + $tier) and .conclusion == "success"))' > /dev/null; then
+                echo "::error::The selected deployment run attempt did not successfully deploy to $TIER."
+                exit 1
+              fi
+              printf 'Verified %s deployment run `%s` (attempt `%s`) for app commit `%s`.\n' \
+                "$TIER" "$DEPLOY_RUN_ID" "$attempt" "$sha" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            "qa:refs/heads/${DEFAULT_BRANCH:?Missing default branch}")
+              # This QA release predates the workflow. Never substitute main's application code.
+              if ! latest=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy.yml/runs?per_page=1" \
+                --jq '.workflow_runs[0] | [.id, .conclusion, .head_sha] | @tsv'); then
+                echo "::error::Could not verify the legacy QA app deployment in GitHub Actions."
+                exit 1
+              fi
+              IFS=$'\t' read -r run status sha <<< "$latest"
+              if [[ "$run" != 47389577374 || "$status" != success ]]; then
+                echo "::error::The legacy QA deployment is no longer the latest app run. Select the deployed QA release ref with this workflow."
+                exit 1
+              fi ;;
+            dev:refs/heads/dev|dev:refs/heads/*_dev|qa:refs/heads/qa|qa:refs/heads/*_qa) ;;
+            *)
+              if [[ "$OPERATION" == migrate || "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+                echo "::error::Select the tier's deployed branch for dev/qa."
+                exit 1
+              fi ;;
+          esac
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::No immutable application commit was identified."
+            exit 1
+          fi
+          printf 'name=%s\nrelease_sha=%s\n' "$TIER" "$sha" >> "$GITHUB_OUTPUT"
+
+      - id: approvals
+        name: Require independent repository approvals for non-QA targets
+        if: inputs.environment != 'qa'
+        shell: bash
+        env:
+          APP: ${{ case(inputs.environment == 'dev', secrets.GCP_DEV_PROJECT_ID, inputs.environment == 'stage', secrets.GCP_STAGE_APP_PROJECT_ID, secrets.GCP_PROD_APP_PROJECT_ID) }}
+          SQL: ${{ case(inputs.environment == 'dev', secrets.GCP_DEV_PROJECT_ID, inputs.environment == 'stage', secrets.GCP_STAGE_SQL_PROJECT_ID, secrets.GCP_PROD_SQL_PROJECT_ID) }}
+        run: |
+          if [[ -z "$APP" || -z "$SQL" ]]; then
+            echo "::error::Missing independent project approval(s) for this tier. See the repository secret names in the README."
+            exit 1
+          fi
+          # Only fingerprints cross into the environment-bound job, never repository secrets.
+          app=$(printf '%s' "$APP" | shasum -a 256)
+          sql=$(printf '%s' "$SQL" | shasum -a 256)
+          printf 'app_digest=%s\nsql_digest=%s\n' "${app%% *}" "${sql%% *}" >> "$GITHUB_OUTPUT"
+
+  configuration:
+    name: Check required settings and migration release
+    needs: tier
+    permissions: {}
+    runs-on: ubuntu-latest
+    environment: ${{ needs.tier.outputs.name }}
+    steps:
+      - id: settings
+        name: Report missing settings without exposing secret values
+        shell: bash
+        env:
+          TIER: ${{ needs.tier.outputs.name }}
+          HAS_PROJECT_ID: ${{ secrets.PROJECT_ID != '' }}
+          HAS_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.WORKLOAD_IDENTITY_PROVIDER != '' }}
+          HAS_SERVICE_ACCOUNT: ${{ secrets.SERVICE_ACCOUNT != '' }}
+          HAS_CLOUD_SQL_INSTANCES: ${{ secrets.CLOUD_SQL_INSTANCES != '' }}
+          HAS_ENV_FILE: ${{ secrets.ENV_FILE != '' }}
+          RELEASE_SHA: ${{ needs.tier.outputs.release_sha }}
+        run: |
+          missing=()
+          required=(PROJECT_ID WORKLOAD_IDENTITY_PROVIDER SERVICE_ACCOUNT CLOUD_SQL_INSTANCES ENV_FILE)
+          for name in "${required[@]}"; do
+            if [[ "$(printenv "HAS_$name")" != true ]]; then missing+=("$name"); fi
+          done
+          if (( ${#missing[@]} )); then
+            echo "::error::Missing or empty GitHub settings for $TIER: ${missing[*]}"
+            echo "Missing or empty GitHub settings for $TIER: ${missing[*]}" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if [[ ! "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The settings check did not receive the selected application commit."
+            exit 1
+          fi
+          echo "Required settings for $TIER are present. Compare application commit \`$RELEASE_SHA\` with the successful deployment. This check did not verify cloud access, the live release, or the database." >> "$GITHUB_STEP_SUMMARY"
+
+  Migrate:
+    needs: [tier, configuration]
+    if: inputs.operation == 'migrate'
+    concurrency:
+      group: ctb-database-migration
+      cancel-in-progress: false
+    permissions:
+      contents: "read"
+      id-token: "write"
+    runs-on: ubuntu-latest
+    environment: ${{ needs.tier.outputs.name }}
+    env:
+      TIER: ${{ needs.tier.outputs.name }}
+      INSTANCE: ${{ secrets.CLOUD_SQL_INSTANCES }}
+      APP_PROJECT: ${{ secrets.PROJECT_ID }}
+      RELEASE_SHA: ${{ needs.tier.outputs.release_sha }}
+
+    steps:
+      - uses: "actions/checkout@v4"
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - id: target
+        name: Check the target and dispatch before cloud access
+        shell: bash
+        env:
+          ALLOWED_APP_DIGEST: ${{ needs.tier.outputs.app_digest }}
+          ALLOWED_SQL_DIGEST: ${{ needs.tier.outputs.sql_digest }}
+        run: |
+          if [[ "$TIER" != dev && "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            echo "::error::Start a new dispatch for $TIER and reconfirm the maintenance window; do not reuse an earlier confirmation."
+            exit 1
+          fi
+          if [[ -z "$APP_PROJECT" || ! "$INSTANCE" =~ ^[a-z0-9.-]+:[a-z0-9-]+:[a-z0-9-]+$ ]]; then
+            echo "::error::Expected the environment's app project and one Cloud SQL connection name."
+            exit 1
+          fi
+          if [[ "$TIER" != qa ]]; then
+            app=$(printf '%s' "$APP_PROJECT" | shasum -a 256)
+            sql=$(printf '%s' "${INSTANCE%%:*}" | shasum -a 256)
+            if [[ "${app%% *}" != "$ALLOWED_APP_DIGEST" || "${sql%% *}" != "$ALLOWED_SQL_DIGEST" ]]; then
+              echo "::error::The app or SQL project does not match this tier's independent approval."
+              exit 1
+            fi
+          fi
+
+      - name: Check out the selected app separately from the workflow
+        if: env.RELEASE_SHA != github.sha
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_SHA }}
+          path: migration-release
+          persist-credentials: false
+
+      - id: build
+        name: Build migration image from the release commit
+        shell: bash
+        run: |
+          source_dir=.
+          if [[ "$RELEASE_SHA" != "$GITHUB_SHA" ]]; then source_dir=migration-release; fi
+          sha=$(git -C "$source_dir" rev-parse HEAD)
+          if [[ "$sha" != "$RELEASE_SHA" ]]; then
+            echo "::error::Checked-out migration source is not the approved release."
+            exit 1
+          fi
+          git -C "$source_dir" archive --format=tar "$sha" | docker build -t ctb-migrate -
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - id: "auth"
+        name: "Authenticate to Google Cloud"
+        uses: "google-github-actions/auth@v2"
+        with:
+          project_id: ${{ secrets.PROJECT_ID }}
+          workload_identity_provider: ${{ secrets.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.SERVICE_ACCOUNT }}
+
+      - name: "Set up Google Cloud SDK"
+        uses: "google-github-actions/setup-gcloud@v2"
+
+      - name: Generate .env file
+        env:
+          CTB_CONFIG: ${{ secrets.ENV_FILE }}
+        run: |
+          : "${CTB_CONFIG:?Missing ENV_FILE}"
+          umask 077
+          printf '%s\n' "$CTB_CONFIG" > "$RUNNER_TEMP/ctb-migrate.env"
+
+      - name: Start Cloud SQL Auth Proxy
+        run: |
+          curl -sSfL -o cloud-sql-proxy "https://storage.googleapis.com/cloud-sql-connectors/cloud-sql-proxy/${CLOUD_SQL_PROXY_VERSION}/cloud-sql-proxy.linux.amd64"
+          chmod +x cloud-sql-proxy
+          sudo mkdir -p /cloudsql && sudo chown "$(id -u):$(id -g)" /cloudsql
+          ./cloud-sql-proxy --unix-socket /cloudsql "$INSTANCE" > proxy.log 2>&1 &
+          for i in $(seq 1 30); do
+            [ -S "/cloudsql/$INSTANCE" ] && exit 0
+            sleep 1
+          done
+          cat proxy.log
+          exit 1
+
+      - id: verify
+        name: Verify the connected MySQL instance socket and schema
+        run: |
+          docker run --rm --network none --hostname ctb-migrate --add-host ctb-migrate:127.0.0.1 \
+            -v /cloudsql:/cloudsql:ro \
+            -v "$RUNNER_TEMP/ctb-migrate.env:/app/.env:ro" \
+            -e INSTANCE ctb-migrate python3 -c '
+          import os
+          import re
+          import warnings
+          from importlib.metadata import version
+          from pathlib import Path
+          from django.db import connection
+          from dotenv import parse_dotenv
+
+          if version("django-dotenv") != "1.4.2":
+              raise SystemExit("Migration release must provide the approved django-dotenv==1.4.2 parser")
+          try:
+              with warnings.catch_warnings():
+                  warnings.simplefilter("error", SyntaxWarning)
+                  database = parse_dotenv(Path("/app/.env").read_text()).get("DATABASE_NAME", "")
+          except SyntaxWarning:
+              raise SystemExit("Malformed entry in ENV_FILE; refusing to migrate") from None
+          if not re.fullmatch(r"[A-Za-z0-9_-]+", database):
+              raise SystemExit("Missing or invalid DATABASE_NAME in ENV_FILE; refusing to migrate")
+          print(f"::add-mask::{database}", flush=True)
+
+          db = connection.settings_dict
+          if (connection.vendor != "mysql" or db["HOST"] != "/cloudsql/" + os.environ["INSTANCE"]
+                  or db["NAME"] != database):
+              raise SystemExit("CTB settings do not match the backup instance and ENV_FILE database")
+          with connection.cursor() as cursor:
+              cursor.execute("SELECT DATABASE()")
+              if cursor.fetchone()[0] != database:
+                  raise SystemExit("Connected to an unexpected database")'
+
+      - id: backup
+        name: Create and verify a successful on-demand backup for this attempt
+        run: bash .github/scripts/migration-backup.sh
+
+      - id: migrate
+        name: Run migrations
+        run: |
+          set -o pipefail
+          docker run --rm --network none --hostname ctb-migrate --add-host ctb-migrate:127.0.0.1 \
+            -v /cloudsql:/cloudsql:ro \
+            -v "$RUNNER_TEMP/ctb-migrate.env:/app/.env:ro" \
+            ctb-migrate \
+            sh -ec 'python3 manage.py migrate --noinput --settings=ctb.settings
+                    python3 manage.py migrate --check --settings=ctb.settings
+                    python3 manage.py showmigrations --settings=ctb.settings' \
+            2>&1 | tee migrate.log
+
+      - name: Cloud SQL Auth Proxy logs
+        if: always()
+        run: if [ -f proxy.log ]; then cat proxy.log; fi
+
+      - name: Summary
+        if: always()
+        env:
+          BACKUP_ID: ${{ steps.backup.outputs.id }}
+          BACKUP_DESCRIPTION: ${{ steps.backup.outputs.description }}
+          BACKUP_OUTCOME: ${{ steps.backup.outcome }}
+          MIGRATE_OUTCOME: ${{ steps.migrate.outcome }}
+          BUILT_SHA: ${{ steps.build.outputs.sha }}
+          WRITERS_QUIESCED: ${{ inputs.writers_quiesced }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+        run: |
+          {
+            echo "## Django migrations"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Environment | \`${TIER}\` in \`${GITHUB_REPOSITORY}\` |"
+            echo "| Dispatch ref | \`${GITHUB_REF}\` |"
+            echo "| Dispatch commit | \`${GITHUB_SHA}\` |"
+            echo "| Selected migration commit | \`${RELEASE_SHA}\` |"
+            echo "| Built migration commit | \`${BUILT_SHA:-not built}\` |"
+            if [[ "$TIER" == dev ]]; then
+              echo "| Writer policy | Dev online exception |"
+            else
+              echo "| Deployed release, window and drained writers confirmed by dispatcher | ${WRITERS_QUIESCED} (not automated) |"
+            fi
+            echo "| Triggered by | @${GITHUB_ACTOR} |"
+            echo "| Cloud SQL Proxy | \`${CLOUD_SQL_PROXY_VERSION}\` |"
+            echo "| Connected target verified | ${VERIFY_OUTCOME:-not run} |"
+            echo "| Backup | ${BACKUP_OUTCOME:-not run} |"
+            echo "| Backup ID | \`${BACKUP_ID:-n/a}\` |"
+            echo "| Backup description | ${BACKUP_DESCRIPTION:-n/a} |"
+            echo "| Migration result | ${MIGRATE_OUTCOME:-not run} |"
+            echo "| Finished | $(date '+%Y-%m-%d %H:%M:%S %Z') |"
+            if [ -f migrate.log ]; then
+              echo
+              echo "<details><summary>Migration output</summary>"
+              echo
+              echo '```'
+              cat migrate.log
+              echo '```'
+              echo "</details>"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
