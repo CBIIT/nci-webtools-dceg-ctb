@@ -10,8 +10,8 @@ tip of a branch. No release-SHA variable is needed.
 
 | Where | Tier | Workflow ref for a migration write |
 | --- | --- | --- |
-| Upstream | `dev`, `qa` | Protected deployed branch named for the tier or ending in `_dev` / `_qa` for that tier |
-| Managed deployment fork | `stage`, `prod` | Protected default branch; supply the app's release tag and deployment run ID as inputs |
+| Upstream | `dev`, `qa` | Deployed branch named for the tier or ending in `_dev` / `_qa` for that tier |
+| Managed deployment fork | `stage`, `prod` | Default branch. Supply the app's release tag and deployment run ID as inputs. |
 
 **Stage and prod:** Deploy the app with **Build and Deploy (CBIIT)** from a
 normal release tag, selecting `stage` or `prod`. Then dispatch **Run Django
