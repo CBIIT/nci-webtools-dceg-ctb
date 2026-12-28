@@ -31,7 +31,7 @@ from that successful GitHub deployment and the backup helper from `main`.
 At dispatch, the exception requires that run to still be the latest upstream
 app workflow run (including dev runs) and successful. It never substitutes the
 `main` application code. If this check fails, deploy a release containing the
-workflow and helper and dispatch from its protected ref. Do not retag an
+workflow and helper and dispatch from its QA branch. Do not retag an
 already deployed release.
 
 **Required settings.** The [migration environment variable inventory](docs/migration-environment-variables.md)
@@ -52,19 +52,14 @@ scoped to each environment, with no repository or organization fallbacks.
 The runner needs federation, SQL connection and backup create/list access;
 the database account needs migration privileges.
 
-**Ref protection.** Install `.github/workflows/migrate.yml` and
+**Workflow refs.** Install `.github/workflows/migrate.yml` and
 `.github/scripts/migration-backup.sh` on the default branch and on any other
-refs used to dispatch migrations. Stage and prod release tags do not need
-either file or tag protection; the migrations run from the default branch.
-The fork flag selects eligible tiers; cloud federation
-must trust the **actual deployment repository and environment**, not just any
-fork with an environment of that name. Repository owners must protect write
-refs (including the default branch for stage, prod, and the first QA write), restrict
-who can update them, and configure environment reviewers and allowed refs.
+refs used to dispatch migrations. Stage and prod migrations run from the
+default branch. The fork flag selects eligible tiers, and cloud federation
+must trust the **actual deployment repository and environment**. Configure
+environment reviewers and allowed refs.
 The `stage` and `prod` environments must allow both the default branch for
-migration and the release tags used for app deployment. A settings check can
-run on an unprotected workflow ref; a migration cannot. The workflow does not
-change repository protections.
+migration and the release tags used for app deployment.
 
 1. Select the target tier and run `check-configuration` (default). The
    workflow verifies the environment exists before binding a job to it.
