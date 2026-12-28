@@ -114,7 +114,7 @@ This uses the same App Engine and Cloud SQL lookups used for QA. It checks every
 | `environment`, `operation`, `writers_quiesced` | Per-run **dispatch inputs**. They supply `TIER`, `OPERATION` and `WRITERS_QUIESCED`; they are not saved Actions settings. |
 | `release_tag`, `deploy_run_id` | Stage/prod **dispatch inputs**. Use the normal release tag and numeric ID of the successful app deployment run for the selected environment. Dispatch from the managed repo's default branch, not from the tag. |
 | `TZ`, `CLOUD_SQL_PROXY_VERSION` | Constants defined in the workflow. |
-| `GH_TOKEN`, `IS_FORK`, `DEFAULT_BRANCH`, `REF_PROTECTED` | GitHub supplies the job token (`github.token`) and repository/ref metadata. `REF_PROTECTED` reports GitHub's decision; it is not an operator override. |
+| `GH_TOKEN`, `IS_FORK`, `DEFAULT_BRANCH` | GitHub supplies the job token (`github.token`) and repository metadata. |
 | `APP_PROJECT`, `INSTANCE`, `CTB_CONFIG` | Job or step aliases of `PROJECT_ID`, `CLOUD_SQL_INSTANCES` and `ENV_FILE`, respectively. |
 | `APP`, `SQL`; `ALLOWED_APP_DIGEST`, `ALLOWED_SQL_DIGEST` | Temporary aliases of the non-QA approval secrets and their fingerprints. No separately stored digests. |
 | `HAS_PROJECT_ID`, `HAS_WORKLOAD_IDENTITY_PROVIDER`, `HAS_SERVICE_ACCOUNT`, `HAS_CLOUD_SQL_INSTANCES`, `HAS_ENV_FILE` | The workflow computes these true/false presence checks; they do not contain the secrets. |

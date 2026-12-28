@@ -73,7 +73,7 @@ esac''')
 
     def route(self, tier, ref, *, fork=False, operation="check-configuration", **overrides):
         env = dict(GITHUB_REPOSITORY=MANAGED if fork else UPSTREAM, IS_FORK=str(fork).lower(), TIER=tier,
-                   OPERATION=operation, WRITERS_QUIESCED="false", REF_PROTECTED="true", GITHUB_REF=ref,
+                   OPERATION=operation, WRITERS_QUIESCED="false", GITHUB_REF=ref,
                    DEFAULT_BRANCH="main", GITHUB_SHA=FIXTURE_SHA, DEPLOY_ROW=f"47389577374\tsuccess\t{LEGACY_SHA}")
         return self.shell(step("tier", "lookup")["run"], **{**env, **overrides})
 
@@ -93,13 +93,10 @@ esac''')
         for overrides in ({"FOUND_TIER": "dev-other"}, {"LOOKUP_STATUS": "1"}):
             self.assertEqual(self.route("dev", "refs/heads/dev", error="Cannot verify the existing", **overrides), {})
 
-    def test_writes_require_protected_tier_ref_and_nondev_writer_hold(self):
+    def test_writes_require_tier_ref_and_nondev_writer_hold(self):
         for tier, ref in (("dev", "refs/heads/main"), ("qa", "refs/heads/release_dev")):
             self.assertEqual(self.route(tier, ref, operation="migrate", WRITERS_QUIESCED="true",
                                         error="tier's deployed branch"), {})
-        self.route("qa", "refs/heads/main", REF_PROTECTED="false")
-        self.assertEqual(self.route("qa", "refs/heads/main", operation="migrate", REF_PROTECTED="false",
-                                    WRITERS_QUIESCED="true", error="protected workflow ref"), {})
         self.assertEqual(self.route("qa", "refs/heads/main", operation="migrate", error="drained writers"), {})
 
     def managed_route(self, tier, ref="refs/heads/main", *, run=MANAGED_RUN, deployed_to=None, **overrides):
@@ -113,13 +110,11 @@ esac''')
         for tier in ("stage", "prod"):
             with self.subTest(tier=tier):
                 selected = {"name": tier, "release_sha": DEPLOYED_SHA}
-                self.assertEqual(self.managed_route(tier, REF_PROTECTED="false"), selected)
+                self.assertEqual(self.managed_route(tier), selected)
                 self.assertEqual(self.managed_route(tier, operation="migrate", WRITERS_QUIESCED="true"), selected)
                 self.assertEqual(self.managed_route(tier, f"refs/tags/{RELEASE_TAG}", operation="migrate",
                                                     WRITERS_QUIESCED="true", error="from the default branch"), {})
                 self.assertEqual(self.managed_route(tier, operation="migrate", error="drained writers"), {})
-                self.assertEqual(self.managed_route(tier, operation="migrate", WRITERS_QUIESCED="true",
-                                                    REF_PROTECTED="false", error="protected workflow ref"), {})
 
     def test_managed_tiers_reject_each_others_deployments_from_the_same_tag(self):
         for tier, deployed_to in (("prod", "stage"), ("stage", "prod")):

@@ -60,7 +60,6 @@ jobs:
           OPERATION: ${{ inputs.operation }}
           WRITERS_QUIESCED: ${{ inputs.writers_quiesced }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          REF_PROTECTED: ${{ github.ref_protected }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           DEPLOY_RUN_ID: ${{ inputs.deploy_run_id }}
         run: |
@@ -80,19 +79,9 @@ jobs:
             echo "::error::Cannot verify the existing '$TIER' GitHub environment. Check the environment name and Actions read access."
             exit 1
           fi
-          if [[ "$OPERATION" == migrate ]]; then
-            if [[ "$REF_PROTECTED" != true ]]; then
-              echo "::error::Writes require a protected workflow ref (the default branch for stage/prod)."
-              exit 1
-            fi
-            if [[ "$TIER" != dev && "$WRITERS_QUIESCED" != true ]]; then
-              echo "::error::Confirm the deployed release, active approved window and drained writers for this dispatch."
-              exit 1
-            fi
-          elif [[ "$REF_PROTECTED" != true ]]; then
-            warning="This settings check is read-only. Writes are blocked on this unprotected ref."
-            echo "::warning::$warning"
-            echo "$warning" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$OPERATION" == migrate && "$TIER" != dev && "$WRITERS_QUIESCED" != true ]]; then
+            echo "::error::Confirm the deployed release, active approved window and drained writers for this dispatch."
+            exit 1
           fi
           sha=$GITHUB_SHA
           case "$TIER:$GITHUB_REF" in
