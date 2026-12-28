@@ -114,7 +114,7 @@ This uses the same App Engine and Cloud SQL lookups used for QA. It checks every
 | `environment`, `operation`, `writers_quiesced` | Per-run **dispatch inputs**. They supply `TIER`, `OPERATION` and `WRITERS_QUIESCED`; they are not saved Actions settings. |
 | `release_tag`, `deploy_run_id` | Stage/prod **dispatch inputs**. Use the normal release tag and numeric ID of the successful app deployment run for the selected environment. Dispatch from the managed repo's default branch, not from the tag. |
 | `TZ`, `CLOUD_SQL_PROXY_VERSION` | Constants defined in the workflow. |
-| `GH_TOKEN`, `IS_FORK`, `DEFAULT_BRANCH`, `REF_PROTECTED` | GitHub supplies the job token (`github.token`) and repository/ref metadata. `REF_PROTECTED` reports GitHub's decision; it is not an operator override. |
+| `GH_TOKEN`, `IS_FORK`, `DEFAULT_BRANCH` | GitHub supplies the job token (`github.token`) and repository metadata. |
 | `APP_PROJECT`, `INSTANCE`, `CTB_CONFIG` | Job or step aliases of `PROJECT_ID`, `CLOUD_SQL_INSTANCES` and `ENV_FILE`, respectively. |
 | `APP`, `SQL`; `ALLOWED_APP_DIGEST`, `ALLOWED_SQL_DIGEST` | Temporary aliases of the non-QA approval secrets and their fingerprints. No separately stored digests. |
 | `HAS_PROJECT_ID`, `HAS_WORKLOAD_IDENTITY_PROVIDER`, `HAS_SERVICE_ACCOUNT`, `HAS_CLOUD_SQL_INSTANCES`, `HAS_ENV_FILE` | The workflow computes these true/false presence checks; they do not contain the secrets. |
@@ -122,6 +122,6 @@ This uses the same App Engine and Cloud SQL lookups used for QA. It checks every
 | `BACKUP_ID`, `BACKUP_DESCRIPTION`, `BACKUP_OUTCOME`, `MIGRATE_OUTCOME`, `VERIFY_OUTCOME` | Results of this run's backup, target check and migration, used in its summary. |
 | `GITHUB_REPOSITORY`, `GITHUB_REF`, `GITHUB_SHA`, `GITHUB_ACTOR`, `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT`, `GITHUB_OUTPUT`, `GITHUB_STEP_SUMMARY`, `RUNNER_TEMP` | Built-in runner variables used by the workflow or backup script. |
 
-**Stage/prod status:** As of the inventory date, managed `main` contains the deployment workflow but neither `migrate.yml` nor `migration-backup.sh`. Install both before dispatching stage or prod migrations from the managed repo's protected default branch. Neither tier requires protected release tags. See [Run Django Migrations](../README.md#run-django-migrations-nciatwp-11038) for the release procedure.
+**Stage and prod:** The managed repo's default branch must contain `migrate.yml` and `migration-backup.sh` before you dispatch a migration from it. See [Run Django Migrations](../README.md#run-django-migrations-nciatwp-11038) for the release procedure.
 
 **Sources:** [Published migration workflow](https://github.com/CBIIT/nci-webtools-dceg-ctb/blob/8ae2eb0519abeba8ee15d8f3824073b5797f1200/.github/workflows/migrate.yml); [backup helper](https://github.com/CBIIT/nci-webtools-dceg-ctb/blob/8ae2eb0519abeba8ee15d8f3824073b5797f1200/.github/scripts/migration-backup.sh); [dev/QA deployment](https://github.com/CBIIT/nci-webtools-dceg-ctb/blob/8ae2eb0519abeba8ee15d8f3824073b5797f1200/.github/workflows/deploy.yml); [stage/prod deployment](https://github.com/CBIIT/nci-webtools-dceg-ctb-cbiit-managed/blob/adae2e94c85b0aba9c083b73eb5516964a45d71c/.github/workflows/deploy.yaml); [deployed QA database settings](https://github.com/CBIIT/nci-webtools-dceg-ctb/blob/b983b281f5aa67ccbe6fea41eeddbd5f4b469055/ctb/settings.py#L101-L109).
